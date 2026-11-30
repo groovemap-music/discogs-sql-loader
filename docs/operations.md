@@ -375,6 +375,14 @@ because this service consumes via `queue.consume(handler)` directly rather than 
 `AsyncResilientRabbitMQ`, which every database and broker call in this service already goes
 through.
 
+`db.client.operation.duration`, `db.client.connection.wait_time`, and
+`messaging.client.operation.duration` use the runtime's seconds-scale bucket boundaries
+(`common.runtime_metrics.SECONDS_DURATION_BUCKETS`, 0.1 ms to 60 s). The locally recorded
+messaging histogram declares the same boundaries. Metric names, units, and attributes are
+unchanged, but a percentile whose time range spans the upgrade mixes the old and new `le`
+sets and should not be trusted. The `groovemap.*` histograms in the table above still use the
+OpenTelemetry default boundaries, which are too coarse for most values in seconds.
+
 Process-scoped runtime metrics (`process.cpu.time`, `process.cpu.utilization`,
 `process.memory.usage`, `process.memory.virtual`, `process.thread.count`,
 `process.open_file_descriptor.count`, `process.context_switches`, and
