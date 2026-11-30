@@ -162,9 +162,16 @@ async def test_a_batch_that_stops_settling_turns_health_unhealthy_within_the_bou
         await postgres_connection.rollback()
         await postgres_connection.set_autocommit(True)
     await until(lambda: loader.health()["status"] == "healthy", 30, "health to recover once the write completes")
+
+    # Wait for the outcome, not for an empty buffer: pending == 0 also holds before the fourth
+    # delivery reaches the handler (prefetch 8, handler runs after the stalled batch settles).
+    async def all_four_settled() -> bool:
+        return await _database_rows(postgres_connection) == 4
+
+    await until(all_four_settled, 30, "all four records to be written")
     await until(lambda: loader.processor.get_stats()["pending"][DATA_TYPE] == 0, 30, "the queue to drain")
     assert await _database_rows(postgres_connection) == 4
-    assert loader.processor._observer.outstanding_accepted()[DATA_TYPE] == 0
+    await until(lambda: loader.processor._observer.outstanding_accepted()[DATA_TYPE] == 0, 30, "accepted deliveries to settle")
 
 
 async def test_a_long_busy_flush_that_keeps_settling_does_not_trip_health(loader: Loader, postgres_connection: psycopg.AsyncConnection[Any]) -> None:
