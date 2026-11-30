@@ -9,7 +9,7 @@ claim is demonstrated by one opt-in lane:
 just test-parity
 ```
 
-The lane starts a disposable PostgreSQL 18 and a disposable Neo4j 2026 community, both
+The lane starts a disposable PostgreSQL 19 and a disposable Neo4j 2026 community, both
 pinned by digest to the images `database-schema`, `discogs-graph-enricher`, and
 `catalog-api` pin, plays one sequence of fixture events through **both** services, and then
 compares the two graphs relation by relation. It lives in

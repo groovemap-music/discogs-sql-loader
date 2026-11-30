@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-postgres_image="${POSTGRES_INTEGRATION_IMAGE:-postgres:18-alpine@sha256:d3e1620b530c944afa6e887d22eb899824da68e19c52024bf98f5220c88a65b2}"
+postgres_image="${POSTGRES_INTEGRATION_IMAGE:-postgres:19-alpine@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f}"
 rabbitmq_image="${RABBITMQ_ADMISSION_IMAGE:-rabbitmq:4.1-management-alpine@sha256:54ef5ff505352c1beef05a97ee9bd6ab95b3559a76629ba0119b1d63d8d6e4b2}"
 run_id="$$"
 postgres_container="discogs-admission-postgres-${run_id}"

@@ -28,7 +28,7 @@ enricher_revision="${PARITY_ENRICHER_REVISION:-22f91857025a201297acb1a22c2ce6f25
 suffix="$$"
 postgres_container="${POSTGRES_PARITY_CONTAINER:-discogs-sql-loader-parity-postgres-${suffix}}"
 neo4j_container="${NEO4J_PARITY_CONTAINER:-discogs-sql-loader-parity-neo4j-${suffix}}"
-postgres_image="${POSTGRES_INTEGRATION_IMAGE:-postgres:18-alpine@sha256:d3e1620b530c944afa6e887d22eb899824da68e19c52024bf98f5220c88a65b2}"
+postgres_image="${POSTGRES_INTEGRATION_IMAGE:-postgres:19-alpine@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f}"
 neo4j_image="${NEO4J_INTEGRATION_IMAGE:-neo4j:2026-community@sha256:dbc377fb9cd8fe8dabc19d3041b197d5ca0ef8bae514cea175b8df265e5b7a76}"
 password="${PARITY_INTEGRATION_PASSWORD:-integration-test-password}"
 
