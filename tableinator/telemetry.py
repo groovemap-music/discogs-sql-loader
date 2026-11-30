@@ -27,6 +27,7 @@ from threading import RLock
 from typing import TYPE_CHECKING, Any
 
 from common import extract_context, flush_span, get_tracer
+from common.runtime_metrics import SECONDS_DURATION_BUCKETS
 from common.telemetry import get_meter, provider_generation
 
 
@@ -146,6 +147,9 @@ def _build_instruments() -> dict[str, Any]:
             MESSAGING_OPERATION_DURATION,
             unit="s",
             description="Duration of a messaging client operation.",
+            # Same series as the runtime wrapper's, so it needs the same boundaries: the SDK's
+            # default ones are millisecond-scale and this records seconds.
+            explicit_bucket_boundaries_advisory=list(SECONDS_DURATION_BUCKETS),
         ),
     }
 
