@@ -115,5 +115,5 @@ under concurrent load plus consumer cancel/re-subscribe. It is separate from the
 service-free check.
 
 The PostgreSQL lane exercises the shared-engine batch path and the `run_delivery` non-batch path
-against a disposable PostgreSQL 18 service, including outcome sets, transient recovery, poison
+against a disposable PostgreSQL 19 service, including outcome sets, transient recovery, poison
 isolation, shutdown drain, purge veto, and settlement counts.
