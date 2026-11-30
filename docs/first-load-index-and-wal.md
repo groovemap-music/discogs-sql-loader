@@ -18,7 +18,7 @@ database-schema change follows from it.
 
 `just benchmark-first-load` (`scripts/benchmark-first-load.{sh,py}`): 60 000 synthetic releases (the
 `benchmark-write-path` generator), batch 500, two workers, through the real batch writer on the repo's pinned
-`postgres:18-alpine`, a fresh container per run with `--rm`, on a random loopback port. 60 000 releases is a
+`postgres:19-alpine`, a fresh container per run with `--rm`, on a random loopback port. 60 000 releases is a
 488 MB database, kept under the 1 GB local cap. `--defer-indexes` drops all 94 secondary indexes (the pinned database-schema 0.6.1 declared 94; main now pins 0.6.3, which has 98, and the table below was measured before that bump) in `public`
 and `graph` (primary keys and unique indexes stay, because `ON CONFLICT` needs them), loads, then recreates them
 (`maintenance_work_mem` 256 MB, two parallel workers). `BENCHMARK_PG_ARGS` passes server settings. Each row is

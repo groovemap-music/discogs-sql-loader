@@ -20,7 +20,7 @@ which (loopback or Unix-socket databases only, even with `--allow-remote-host`, 
 
 ## What it does
 
-`scripts/benchmark-write-path.sh` starts the repo's pinned `postgres:18-alpine` with `--rm` on a random
+`scripts/benchmark-write-path.sh` starts the repo's pinned `postgres:19-alpine` with `--rm` on a random
 loopback port, and removes the container and its anonymous volume on exit (`docker rm -fv`).
 `scripts/benchmark-write-path.py` applies the pinned `groovemap-database-schema`, builds deterministic
 Discogs-shaped releases (artists, labels, genres, styles, 0-14 credits, 0-4 companies, 4-16 tracks with
