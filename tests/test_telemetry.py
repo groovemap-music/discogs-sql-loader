@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from aio_pika.abc import AbstractIncomingMessage
 from common import WriteAdmission
+from common.runtime_metrics import SECONDS_DURATION_BUCKETS
 
 from tableinator import telemetry
 from tableinator.batch_processor import BatchConfig, PostgreSQLBatchProcessor
@@ -41,6 +42,14 @@ class TestDomainInstrumentShapes:
         metric = metrics_collector.metrics()[telemetry.PIPELINE_MESSAGE_DURATION]
         assert metric.unit == "s"
         assert metrics_collector.attributes(telemetry.PIPELINE_MESSAGE_DURATION) == [{"source": "discogs", "entity": "labels"}]
+
+    def test_consumed_message_duration_uses_the_runtime_seconds_buckets(self, metrics_collector: MetricsCollector) -> None:
+        """This loader records the series itself, so the runtime's own bucket advisory does not reach it."""
+        telemetry.record_consumed_message("groovemap-discogs-tableinator-artists", 0.03)
+
+        point = metrics_collector.points(telemetry.MESSAGING_OPERATION_DURATION)[0]
+        assert tuple(point.explicit_bounds) == SECONDS_DURATION_BUCKETS
+        assert point.bucket_counts[SECONDS_DURATION_BUCKETS.index(0.05)] == 1
 
     def test_batch_size_is_an_items_histogram(self, metrics_collector: MetricsCollector) -> None:
         telemetry.record_batch_size("masters", 42)
