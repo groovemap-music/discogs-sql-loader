@@ -1,8 +1,15 @@
 # Shared delivery runtime attestation
 
 Discogs SQL delivery lifecycle behavior is pinned to `groovemap-runtime` source revision
-`89811f45331df19b2ce065e2fec86fd516a47a43`, whose Git tree is
-`518247bc6abf66e76a982484dc557a7ef5c86329`. It supersedes `068773653ab0edc78030c38f9c50c91c58815fcf`
+`c440b6f8c23850ab20eb2851d4603cb63a58ce91`, whose Git tree is
+`46a39c2f4ff44def3a13b5a279ef36919a8e0f37`. Both `pyproject.toml` and `uv.lock` resolve that
+immutable revision; the container wheel preparation guard requires the same revision. It
+supersedes `89811f45331df19b2ce065e2fec86fd516a47a43`
+(tree `518247bc6abf66e76a982484dc557a7ef5c86329`). The only change to the runtime's source between
+the two is in `common.runtime_metrics`: its seconds-valued histograms now declare seconds-scale
+bucket boundaries. Delivery, batch, pool, and broker behavior is unchanged.
+
+That revision superseded `068773653ab0edc78030c38f9c50c91c58815fcf`
 (tree `f63beae1760b50e6e76d89e2706b664795b79647`), whose engine reported a key complete while its records
 were on the broker, so `extraction_complete` could purge rows those records were about to refresh, and
 which bounded neither a hung write nor a delivery waiting for capacity. Returned deliveries now count
@@ -21,8 +28,7 @@ That revision superseded `6d0425f908e01a446b040e2993045e2afe30460e`
 (tree `abec17ef8df697bdb3b0495ac6186315d69f6b56`), whose loader-local classifier and unbounded batch
 holds it replaces: `PostgreSQLFailureClassifier` now comes from `common.postgres_resilient`, where only
 SQLSTATE class 54 is a permanent `OperationalError`, and `BatchPolicy.max_hold_s` is set from
-`POSTGRES_BATCH_MAX_HOLD_S` (default 900 s). Both `pyproject.toml` and `uv.lock` resolve that
-immutable revision; the container wheel preparation guard requires the same revision.
+`POSTGRES_BATCH_MAX_HOLD_S` (default 900 s).
 
 | Consumer-owned reference | Previous published pin | Reconciled canonical pin | Evidence |
 | --- | --- | --- | --- |

@@ -59,10 +59,10 @@ packages = ["tableinator"]
 exclude-newer = "7 days"
 # The schema producer's historical runtime URL is immutable; resolve its dev dependency
 # against this loader's active tested runtime rather than locking two revisions.
-override-dependencies = ["groovemap-runtime[neo4j,otel,postgres,rabbitmq] @ git+https://github.com/groovemap-music/python-libraries.git@89811f45331df19b2ce065e2fec86fd516a47a43"]
+override-dependencies = ["groovemap-runtime[neo4j,otel,postgres,rabbitmq] @ git+https://github.com/groovemap-music/python-libraries.git@c440b6f8c23850ab20eb2851d4603cb63a58ce91"]
 
 [tool.uv.sources]
-groovemap-runtime = { git = "https://github.com/groovemap-music/python-libraries.git", rev = "89811f45331df19b2ce065e2fec86fd516a47a43" }
+groovemap-runtime = { git = "https://github.com/groovemap-music/python-libraries.git", rev = "c440b6f8c23850ab20eb2851d4603cb63a58ce91" }
 groovemap-database-schema = { git = "https://github.com/groovemap-music/database-schema.git", rev = "a225c3db6556adf3141ce115b5afb96068d2c44e" }
 
 [tool.ruff]
