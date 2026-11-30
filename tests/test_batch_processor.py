@@ -67,7 +67,7 @@ class TestPolicyAdapters:
     def test_runtime_is_pinned_to_the_reviewed_revision(self) -> None:
         pyproject = Path("pyproject.toml").read_text()
         lock = Path("uv.lock").read_text()
-        revision = "89811f45331df19b2ce065e2fec86fd516a47a43"
+        revision = "c440b6f8c23850ab20eb2851d4603cb63a58ce91"
         assert revision in pyproject
         assert f"#{revision}" in lock
 
