@@ -32,7 +32,8 @@ Run the service locally with `uv run discogs-sql-loader`. PostgreSQL and RabbitM
 external dependencies; use the separately versioned
 [`deployment`](https://github.com/groovemap-music/deployment) repository for the full
 stack. Build and inspect the repository-owned image with `just image`. The published
-image name is `ghcr.io/groovemap-music/discogs-sql-loader`.
+image name is `ghcr.io/groovemap-music/discogs-sql-loader`; tag releases publish it as a
+`linux/amd64` and `linux/arm64` multi-platform index.
 
 `just check` checks formatting, lints the source, verifies promoted contracts, scans for
 secrets, type-checks, runs the mocked unit and regression suite with coverage, builds
