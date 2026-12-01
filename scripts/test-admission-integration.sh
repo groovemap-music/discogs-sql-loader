@@ -9,7 +9,9 @@ rabbitmq_container="discogs-admission-rabbitmq-${run_id}"
 temp_dir="$(mktemp -d)"
 
 cleanup() {
-    docker rm -f "${rabbitmq_container}" "${postgres_container}" >/dev/null 2>&1 || true
+    # -v removes the anonymous data volumes the postgres and rabbitmq images declare;
+    # named volumes are untouched.
+    docker rm -fv "${rabbitmq_container}" "${postgres_container}" >/dev/null 2>&1 || true
     rm -rf -- "${temp_dir}"
 }
 trap cleanup EXIT
