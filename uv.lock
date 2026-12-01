@@ -7,7 +7,7 @@ exclude-newer = "0001-01-01T00:00:00Z" # This has no effect and is included for 
 exclude-newer-span = "P7D"
 
 [manifest]
-overrides = [{ name = "groovemap-runtime", extras = ["neo4j", "otel", "postgres", "rabbitmq"], git = "https://github.com/groovemap-music/python-libraries.git?rev=c440b6f8c23850ab20eb2851d4603cb63a58ce91" }]
+overrides = [{ name = "groovemap-runtime", extras = ["otel", "postgres", "rabbitmq"], git = "https://github.com/groovemap-music/python-libraries.git?rev=c440b6f8c23850ab20eb2851d4603cb63a58ce91" }]
 
 [[package]]
 name = "aio-pika"
@@ -433,7 +433,7 @@ name = "groovemap-database-schema"
 version = "0.13.0"
 source = { git = "https://github.com/groovemap-music/database-schema.git?rev=a225c3db6556adf3141ce115b5afb96068d2c44e#a225c3db6556adf3141ce115b5afb96068d2c44e" }
 dependencies = [
-    { name = "groovemap-runtime", extra = ["neo4j", "otel", "postgres", "rabbitmq"] },
+    { name = "groovemap-runtime", extra = ["otel", "postgres", "rabbitmq"] },
     { name = "psycopg", extra = ["binary"] },
 ]
 
@@ -443,7 +443,7 @@ version = "0.6.0"
 source = { editable = "." }
 dependencies = [
     { name = "aio-pika" },
-    { name = "groovemap-runtime", extra = ["neo4j", "otel", "postgres", "rabbitmq"] },
+    { name = "groovemap-runtime", extra = ["otel", "postgres", "rabbitmq"] },
     { name = "orjson" },
     { name = "psycopg", extra = ["binary"] },
     { name = "structlog" },
@@ -456,6 +456,7 @@ dev = [
     { name = "cyclonedx-bom" },
     { name = "groovemap-database-schema" },
     { name = "mypy" },
+    { name = "neo4j-rust-ext" },
     { name = "pip-audit" },
     { name = "pip-licenses" },
     { name = "pytest" },
@@ -482,6 +483,7 @@ dev = [
     { name = "cyclonedx-bom", specifier = ">=7.5.0" },
     { name = "groovemap-database-schema", git = "https://github.com/groovemap-music/database-schema.git?rev=a225c3db6556adf3141ce115b5afb96068d2c44e" },
     { name = "mypy", specifier = ">=2.4.0" },
+    { name = "neo4j-rust-ext", specifier = ">=6.3.0.0" },
     { name = "pip-audit", specifier = ">=2.10.1" },
     { name = "pip-licenses", specifier = ">=5.5.5" },
     { name = "pytest", specifier = ">=9.1.1" },
@@ -502,9 +504,6 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
-neo4j = [
-    { name = "neo4j-rust-ext" },
-]
 otel = [
     { name = "opentelemetry-api" },
     { name = "opentelemetry-exporter-otlp-proto-http" },

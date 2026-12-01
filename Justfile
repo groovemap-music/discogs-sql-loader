@@ -96,6 +96,7 @@ prepare-runtime-wheel:
 
 image: prepare-runtime-wheel
     bash scripts/build-image.sh
+    uv run python scripts/check-image-deps.py discogs-sql-loader:local
     docker run --rm --entrypoint /app/.venv/bin/python discogs-sql-loader:local -c 'import tableinator.tableinator'
     test "$(docker run --rm --entrypoint /usr/bin/id discogs-sql-loader:local -u):$(docker run --rm --entrypoint /usr/bin/id discogs-sql-loader:local -g)" = "1000:1000"
 
