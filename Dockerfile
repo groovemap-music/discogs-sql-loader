@@ -11,9 +11,18 @@ COPY .build/runtime/*.whl /wheels/
 COPY pyproject.toml README.md LICENSE ./
 COPY tableinator/ ./tableinator/
 
-RUN uv venv /app/.venv && \
-    uv pip install --no-config --python /app/.venv/bin/python "/wheels/$(basename "$(find /wheels -name '*.whl' -print -quit)")[otel,postgres,rabbitmq]" && \
-    uv pip install --python /app/.venv/bin/python --no-deps . && \
+# Third-party packages come only from uv.lock, at its versions and hash-verified. The shared runtime
+# is a git source in the lock, so it is left out of the export and installed from the wheel that
+# scripts/prepare-runtime-wheel.sh builds at the pinned commit. `uv pip check` fails the build if the
+# locked set misses a requirement, and `just image` compares the installed set with uv.lock
+# (scripts/check-image-deps.py).
+COPY uv.lock ./
+RUN uv export --frozen --no-dev --no-emit-project --no-emit-package groovemap-runtime \
+      --output-file /tmp/requirements.txt >/dev/null && \
+    uv venv /app/.venv && \
+    uv pip install --no-config --python /app/.venv/bin/python --require-hashes --no-deps --requirements /tmp/requirements.txt && \
+    uv pip install --no-config --python /app/.venv/bin/python --no-deps /wheels/*.whl . && \
+    uv pip check --python /app/.venv/bin/python && \
     find /app/.venv -type f -name '*.py[co]' -delete && \
     find /app/.venv -type d -name __pycache__ -prune -exec rm -rf '{}' +
 
