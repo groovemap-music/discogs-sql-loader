@@ -2,8 +2,12 @@
 
 import re
 import shlex
+import shutil
+import subprocess
 import tomllib
 from pathlib import Path
+
+from tests.test_image_dependencies import dockerfile_export_arguments
 
 
 ROOT = Path(__file__).parent.parent
@@ -57,22 +61,27 @@ def test_image_does_not_persist_credential_placeholders() -> None:
             assert not [key for key in keys if SENSITIVE_ENV.search(key)]
 
 
-def test_runtime_wheel_install_extras_match_pyproject() -> None:
-    """The production image installs the runtime wheel directly, not via pyproject's
-    own dependency resolution — so the extras named on the Dockerfile's `uv pip
-    install` line must be kept in lockstep with pyproject.toml by hand. A drift here
-    silently ships a production image missing a capability (gm-discogs-sql-loader-ce6.1:
+def test_image_installs_every_declared_runtime_extra() -> None:
+    """The image installs the runtime wheel with --no-deps, so what each extra declared in
+    pyproject.toml needs arrives only through the Dockerfile's locked export. An export that
+    misses one silently ships an image without that capability (gm-discogs-sql-loader-ce6.1:
     the otel extra was missing, so no metric in the OTEL-metrics program ever left the
     container)."""
-    dockerfile_match = re.search(r"-print -quit\)\"\)\[([\w,]+)\]\"", DOCKERFILE)
-    assert dockerfile_match, "could not find the runtime wheel install line's extras in the Dockerfile"
-    dockerfile_extras = set(dockerfile_match.group(1).split(","))
+    uv = shutil.which("uv")
+    assert uv is not None
+    exported = subprocess.run(  # noqa: S603 - arguments come from the repository's own Dockerfile
+        [uv, *dockerfile_export_arguments()], cwd=ROOT, capture_output=True, text=True, check=True
+    ).stdout
+    exported_names = set(re.findall(r"^([A-Za-z0-9._-]+)==", exported, re.MULTILINE))
 
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text())
     dependencies = pyproject["project"]["dependencies"]
     runtime_dependency = next(dep for dep in dependencies if dep.startswith("groovemap-runtime["))
     pyproject_match = re.search(r"groovemap-runtime\[([\w,]+)\]", runtime_dependency)
     assert pyproject_match
-    pyproject_extras = set(pyproject_match.group(1).split(","))
 
-    assert dockerfile_extras == pyproject_extras
+    lock = tomllib.loads((ROOT / "uv.lock").read_text())
+    runtime = next(package for package in lock["package"] if package["name"] == "groovemap-runtime")
+    for extra in pyproject_match.group(1).split(","):
+        required = {dependency["name"] for dependency in runtime["optional-dependencies"][extra]}
+        assert required <= exported_names, f"the image export misses packages of the {extra} extra: {required - exported_names}"
