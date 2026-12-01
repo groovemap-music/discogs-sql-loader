@@ -104,7 +104,7 @@ bump-preview:
 
 # Update local version metadata and changelog only; do not commit, tag, push, or publish.
 bump:
-    uv run cz bump --version-files-only --changelog --yes --check-consistency
+    uv run python scripts/bump_keeping_release_notes.py
     uv lock
 
 release-dry-run: check
