@@ -4,7 +4,7 @@ ARG PYTHON_IMAGE=python:3.14.7-slim@sha256:cad9a2c871761c413caa6fdd6441c783451e7
 
 FROM ${PYTHON_IMAGE} AS builder
 
-RUN pip install --no-cache-dir uv==0.12.5
+RUN pip install --no-cache-dir uv==0.13.7
 WORKDIR /app
 
 COPY .build/runtime/*.whl /wheels/
