@@ -4,7 +4,7 @@
 immutable automation, package construction and installation, MIT metadata, secret scans, and
 version consistency. `just audit` performs the network-backed Python vulnerability audit.
 
-`just image` builds `discogs-sql-loader:local`, verifies its installed service import, and checks
+`just image` builds `discogs-sql-loader:local`, verifies that its installed distributions match `uv.lock` exactly, verifies its installed service import, and checks
 its numeric non-root runtime identity. `just release-dry-run` produces local checksums, an SBOM,
 third-party notices, and provenance without creating a tag, upload, release, or repository
 setting.

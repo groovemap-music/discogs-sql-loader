@@ -42,6 +42,7 @@ dev = [
     "cyclonedx-bom>=7.5.0",
     "groovemap-database-schema==0.13.0",
     "mypy>=2.4.0",
+    "neo4j-rust-ext>=6.3.0.0",
     "pip-audit>=2.10.1",
     "pip-licenses>=5.5.5",
     "pytest>=9.1.1",
@@ -59,7 +60,10 @@ packages = ["tableinator"]
 exclude-newer = "7 days"
 # The schema producer's historical runtime URL is immutable; resolve its dev dependency
 # against this loader's active tested runtime rather than locking two revisions.
-override-dependencies = ["groovemap-runtime[neo4j,otel,postgres,rabbitmq] @ git+https://github.com/groovemap-music/python-libraries.git@c440b6f8c23850ab20eb2851d4603cb63a58ce91"]
+# An override also replaces this project's own requirement, so it lists exactly the extras the
+# loader runs with: anything more would enter the `--no-dev` locked set the image installs. The
+# schema producer's `neo4j` extra is therefore declared as a dev dependency above.
+override-dependencies = ["groovemap-runtime[otel,postgres,rabbitmq] @ git+https://github.com/groovemap-music/python-libraries.git@c440b6f8c23850ab20eb2851d4603cb63a58ce91"]
 
 [tool.uv.sources]
 groovemap-runtime = { git = "https://github.com/groovemap-music/python-libraries.git", rev = "c440b6f8c23850ab20eb2851d4603cb63a58ce91" }
