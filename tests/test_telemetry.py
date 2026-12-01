@@ -15,14 +15,17 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from aio_pika.abc import AbstractIncomingMessage
 from common import WriteAdmission
+from common.batch import DEFAULT_MAX_WRITE_S
 from common.runtime_metrics import SECONDS_DURATION_BUCKETS
 
 from tableinator import telemetry
-from tableinator.batch_processor import BatchConfig, PostgreSQLBatchProcessor
+from tableinator.batch_processor import BROKER_CONSUMER_TIMEOUT_S, BatchConfig, PostgreSQLBatchProcessor
 from tableinator.tableinator import on_data_message
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from tests.conftest import MetricsCollector
 
 
@@ -50,6 +53,57 @@ class TestDomainInstrumentShapes:
         point = metrics_collector.points(telemetry.MESSAGING_OPERATION_DURATION)[0]
         assert tuple(point.explicit_bounds) == SECONDS_DURATION_BUCKETS
         assert point.bucket_counts[SECONDS_DURATION_BUCKETS.index(0.05)] == 1
+
+    @pytest.mark.parametrize(
+        ("metric", "record"),
+        [
+            (telemetry.PIPELINE_MESSAGE_DURATION, lambda seconds: telemetry.record_message("artists", "processed", seconds)),
+            (telemetry.PIPELINE_BATCH_FLUSH_DURATION, lambda seconds: telemetry.record_batch_flush("artists", seconds, "success")),
+            (telemetry.DERIVED_REFRESH_DURATION, lambda seconds: telemetry.record_derived_refresh_transition("completed", seconds)),
+        ],
+    )
+    def test_own_duration_histograms_use_seconds_buckets(
+        self, metrics_collector: MetricsCollector, metric: str, record: Callable[[float], None]
+    ) -> None:
+        """The SDK's default boundaries are millisecond-scale and would put 30 ms in (0, 5]."""
+        record(0.03)
+
+        point = metrics_collector.points(metric)[0]
+        bounds = tuple(point.explicit_bounds)
+        assert bounds[: len(SECONDS_DURATION_BUCKETS)] == SECONDS_DURATION_BUCKETS
+        bucket = list(point.bucket_counts).index(1)
+        assert (bounds[bucket - 1], bounds[bucket]) == (0.025, 0.05)
+
+    @pytest.mark.parametrize(
+        ("metric", "record", "longest_s"),
+        [
+            # A held delivery is settled within the broker's consumer_timeout.
+            (
+                telemetry.PIPELINE_MESSAGE_DURATION,
+                lambda seconds: telemetry.record_message("artists", "processed", seconds),
+                BROKER_CONSUMER_TIMEOUT_S,
+            ),
+            # One write attempt is bounded by max_write_s.
+            (
+                telemetry.PIPELINE_BATCH_FLUSH_DURATION,
+                lambda seconds: telemetry.record_batch_flush("artists", seconds, "success"),
+                DEFAULT_MAX_WRITE_S,
+            ),
+            # The linear full-dump illustration in docs/derived-refresh-ack-budget.md.
+            (
+                telemetry.DERIVED_REFRESH_DURATION,
+                lambda seconds: telemetry.record_derived_refresh_transition("completed", seconds),
+                2056.218,
+            ),
+        ],
+    )
+    def test_duration_buckets_reach_the_longest_expected_observation(
+        self, metrics_collector: MetricsCollector, metric: str, record: Callable[[float], None], longest_s: float
+    ) -> None:
+        record(longest_s)
+
+        point = metrics_collector.points(metric)[0]
+        assert point.bucket_counts[-1] == 0, "the sample fell in the +Inf bucket"
 
     def test_batch_size_is_an_items_histogram(self, metrics_collector: MetricsCollector) -> None:
         telemetry.record_batch_size("masters", 42)

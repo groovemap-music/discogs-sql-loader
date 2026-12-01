@@ -380,8 +380,21 @@ through.
 (`common.runtime_metrics.SECONDS_DURATION_BUCKETS`, 0.1 ms to 60 s). The locally recorded
 messaging histogram declares the same boundaries. Metric names, units, and attributes are
 unchanged, but a percentile whose time range spans the upgrade mixes the old and new `le`
-sets and should not be trusted. The `groovemap.*` histograms in the table above still use the
-OpenTelemetry default boundaries, which are too coarse for most values in seconds.
+sets and should not be trusted.
+
+The loader's own duration histograms start with the same boundaries and add the ones below
+where the duration can exceed 60 s. The same caution applies to a range that spans the change.
+
+| Metric | Boundaries above 60 s, in seconds | Why |
+| --- | --- | --- |
+| `groovemap.pipeline.message.duration` | 120, 300, 600, 900, 1500, 1800 | includes the time a batch holds the delivery (`POSTGRES_BATCH_MAX_HOLD_S`), within the 1800 s `consumer_timeout` |
+| `groovemap.pipeline.batch.flush.duration` | 120, 180 | one write attempt, bounded by `POSTGRES_BATCH_MAX_WRITE_S`, plus settlement |
+| `groovemap.derived_refresh.duration` | 120, 180, 300, 600, 900, 1800, 3600, 7200 | see the [ack-budget report](derived-refresh-ack-budget.md) |
+
+`messaging.client.operation.duration` stops at 60 s, as the runtime's series does, so a held
+delivery lands in its `+Inf` bucket; use `groovemap.pipeline.message.duration` for long holds.
+`groovemap.pipeline.batch.size`, `groovemap.derived_refresh.pending.age`, `.attempts`, and
+`.superseded` use the OpenTelemetry default boundaries.
 
 Process-scoped runtime metrics (`process.cpu.time`, `process.cpu.utilization`,
 `process.memory.usage`, `process.memory.virtual`, `process.thread.count`,

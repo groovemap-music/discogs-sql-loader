@@ -68,6 +68,18 @@ SOURCE = "discogs"
 STORE = "postgresql"
 MESSAGING_SYSTEM = "rabbitmq"
 
+# Bucket boundaries, in seconds, for the groovemap.* duration histograms this service records.
+# The SDK's default ones are millisecond-scale. Each starts with the runtime's tuple and goes past
+# its 60 s only as far as that duration really does.
+# One delivery, including the time a batch holds it (POSTGRES_BATCH_MAX_HOLD_S, 1500 s by
+# default); the broker's consumer_timeout ends the wait at 1800 s.
+MESSAGE_DURATION_BUCKETS = (*SECONDS_DURATION_BUCKETS, 120.0, 300.0, 600.0, 900.0, 1500.0, 1800.0)
+# One batch write attempt, bounded by POSTGRES_BATCH_MAX_WRITE_S (120 s by default), plus settlement.
+BATCH_FLUSH_DURATION_BUCKETS = (*SECONDS_DURATION_BUCKETS, 120.0, 180.0)
+# One derived-refresh attempt: about 120 s on 1M releases, and longer than the 1800 s ack timeout
+# is possible on a full dump (docs/derived-refresh-ack-budget.md).
+DERIVED_REFRESH_DURATION_BUCKETS = (*SECONDS_DURATION_BUCKETS, 120.0, 180.0, 300.0, 600.0, 900.0, 1800.0, 3600.0, 7200.0)
+
 _lock = RLock()
 _instruments: dict[str, Any] = {}
 _instrument_generation = -1
@@ -85,6 +97,7 @@ def _build_instruments() -> dict[str, Any]:
             PIPELINE_MESSAGE_DURATION,
             unit="s",
             description="Duration of handling one catalog message.",
+            explicit_bucket_boundaries_advisory=list(MESSAGE_DURATION_BUCKETS),
         ),
         PIPELINE_BATCH_SIZE: meter.create_histogram(
             PIPELINE_BATCH_SIZE,
@@ -95,6 +108,7 @@ def _build_instruments() -> dict[str, Any]:
             PIPELINE_BATCH_FLUSH_DURATION,
             unit="s",
             description="Duration of a batch flush to the store.",
+            explicit_bucket_boundaries_advisory=list(BATCH_FLUSH_DURATION_BUCKETS),
         ),
         PIPELINE_CONSUMERS_ACTIVE: meter.create_up_down_counter(
             PIPELINE_CONSUMERS_ACTIVE,
@@ -134,6 +148,7 @@ def _build_instruments() -> dict[str, Any]:
             DERIVED_REFRESH_DURATION,
             unit="s",
             description="Duration of a completed or failed derived-refresh attempt.",
+            explicit_bucket_boundaries_advisory=list(DERIVED_REFRESH_DURATION_BUCKETS),
         ),
         DERIVED_REFRESH_SUPERSEDED: meter.create_histogram(
             DERIVED_REFRESH_SUPERSEDED,
