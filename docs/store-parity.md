@@ -3,7 +3,7 @@
 Neo4j remains the authoritative graph store. This loader also writes ordinary graph
 relations into PostgreSQL for relational analytics consumers, and those writes must stay
 aligned with the graph that `discogs-graph-enricher` writes into Neo4j. That cross-store
-claim is demonstrated by one opt-in lane:
+claim is demonstrated by one lane:
 
 ```bash
 just test-parity
@@ -17,7 +17,9 @@ compares the two graphs relation by relation. It lives in
 
 It is outside `just check` and outside `just test-integration`. It is the only lane in this
 repository that needs a second engine, so it carries its own `parity` marker and
-`just test-integration` deselects it.
+`just test-integration` deselects it. It runs in CI as its own `parity` job in
+`.github/workflows/ci.yml`, on every pull request and every push to `main` (and the weekly
+schedule), so a parity failure fails CI. Nothing in the job is skipped, deselected or retried.
 
 ## How both sides are driven
 
