@@ -164,6 +164,7 @@ def reset_service_state() -> Iterator[None]:
 
     def reset() -> None:
         service.shutdown_requested = False
+        service.shutdown_signum = None
         service.config = None
         service.connection_pool = None
         service.write_admission = _TestWriteAdmission()
