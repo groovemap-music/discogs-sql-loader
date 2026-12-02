@@ -3,7 +3,7 @@
 All notable changes to this repository will be recorded here by Commitizen from
 Conventional Commits.
 
-## Unreleased
+## v0.7.0 (2026-12-01)
 
 ### Release notes
 
@@ -14,6 +14,14 @@ This release publishes the image as a multi-platform index for `linux/amd64` and
 `groovemap-runtime` is pinned to `c440b6f` (from `89811f4`). Operators will see one change: `db.client.operation.duration`, `db.client.connection.wait_time` and `messaging.client.operation.duration`, including the messaging series this loader records itself, now have seconds-scale histogram buckets (0.1 ms to 60 s). Metric names, units and attributes are unchanged. Their percentiles from earlier releases are not meaningful, and a query whose range spans the upgrade mixes the old and new buckets. A query that hard-codes an old `le` value must be updated. Delivery, batch, PostgreSQL pool and broker behaviour is unchanged, and no configuration or schema change is needed.
 
 `groovemap.pipeline.message.duration`, `groovemap.pipeline.batch.flush.duration` and `groovemap.derived_refresh.duration` now have seconds-scale histogram buckets too: the same 0.1 ms to 60 s, extended to 1800 s, 180 s and 7200 s respectively. Metric names, units and attributes are unchanged. The same caution about earlier percentiles, ranges that span the upgrade and hard-coded `le` values applies.
+
+### Fix
+
+- **shutdown**: keep the signal handler free of I/O
+- **build**: keep buildx plugin when build-image isolates the docker config
+- **test**: remove admission containers' anonymous volumes on exit
+- **telemetry**: give pipeline and derived_refresh durations seconds-scale buckets
+- **telemetry**: give messaging.client.operation.duration seconds-scale buckets
 
 ## v0.6.0 (2026-11-09)
 
