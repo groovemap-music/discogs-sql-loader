@@ -5,6 +5,7 @@ import os
 import signal
 import subprocess
 import sys
+import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -192,6 +193,39 @@ asyncio.run(main())
         os.kill(process.pid, signal.SIGTERM)
         _stdout, stderr = process.communicate(timeout=3)
     assert process.returncode == 0, stderr
+
+
+def test_sigterm_during_stdout_write_exits_gracefully() -> None:
+    """A signal that lands while the main thread is blocked writing stdout must not re-enter it.
+
+    The parent leaves the pipe unread, so the child blocks inside a stdout write when SIGTERM
+    arrives. The old handler logged from inside that write and crashed with
+    ``RuntimeError: reentrant call inside <_io.BufferedWriter name='<stdout>'>``.
+    """
+    program = """
+import signal, sys, time
+import tableinator.tableinator as service
+signal.signal(signal.SIGTERM, service.signal_handler)
+print('READY', flush=True)
+chunk = 'x' * 65536 + '\\n'
+while not service.shutdown_requested:
+    sys.stdout.write(chunk)
+service.announce_shutdown_request()
+print('DRAINED', file=sys.stderr, flush=True)
+"""
+    with subprocess.Popen(  # noqa: S603 -- fixed local regression program and current test interpreter
+        [sys.executable, "-c", program], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    ) as process:
+        assert process.stdout is not None
+        assert process.stdout.readline().strip() == "READY"
+        # The pipe is never read before the signal, so the child is parked inside a stdout write.
+        time.sleep(0.5)
+        os.kill(process.pid, signal.SIGTERM)
+        stdout, stderr = process.communicate(timeout=10)
+    assert process.returncode == 0, stderr
+    assert "reentrant" not in stderr
+    assert "DRAINED" in stderr
+    assert "Received signal" in stdout
 
 
 async def _hanging_close() -> None:

@@ -417,15 +417,27 @@ def batch_config() -> BatchConfig:
     )
 
 
-# Global shutdown flag
+# Global shutdown flag, and the signal that set it (for the log line emitted from normal code).
 shutdown_requested = False
+shutdown_signum: int | None = None
 
 
 def signal_handler(signum: int, _frame: Any) -> None:
-    """Handle shutdown signals gracefully."""
-    global shutdown_requested
-    logger.info("🛑 Received signal, initiating graceful shutdown...", signum=signum)
+    """Record a shutdown request. Runs between bytecodes of the main thread, so it does no I/O.
+
+    A log write here can re-enter a stdout write that the main thread is in the middle of and
+    raise ``RuntimeError: reentrant call inside <stdout>``. The receipt is logged by
+    ``announce_shutdown_request`` from normal code instead.
+    """
+    global shutdown_requested, shutdown_signum
+    shutdown_signum = signum
     shutdown_requested = True
+
+
+def announce_shutdown_request() -> None:
+    """Log the shutdown request recorded by ``signal_handler``. Call from normal code only."""
+    if shutdown_signum is not None:
+        logger.info("🛑 Received signal, initiating graceful shutdown...", signum=shutdown_signum)
 
 
 def get_connection() -> Any:
@@ -2155,6 +2167,7 @@ async def main() -> None:
     if amqp_connection is None:
         if shutdown_requested:
             # A signal arrived while still connecting: a requested stop, not a failed start.
+            announce_shutdown_request()
             logger.info("🛑 Shutdown requested before the AMQP connection was established")
             shutdown_telemetry()
             return
@@ -2255,6 +2268,7 @@ async def main() -> None:
             # Check for shutdown periodically
             while not shutdown_requested:
                 await asyncio.sleep(1.0)
+            announce_shutdown_request()
 
         except KeyboardInterrupt:
             logger.info("🛑 Received interrupt signal, shutting down gracefully")
