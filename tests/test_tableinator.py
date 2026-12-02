@@ -1193,12 +1193,32 @@ class TestSignalHandler:
 
         assert tableinator.tableinator.shutdown_requested is True
 
-    def test_signal_handler_logs_signal_number(self) -> None:
-        """Test that signal handler logs the signal number."""
+    def test_signal_handler_does_no_io(self) -> None:
+        """The handler runs inside the main thread's stdout writes, so it must not log."""
+        import tableinator.tableinator
+
         with patch("tableinator.tableinator.logger") as mock_logger:
             signal_handler(signal.SIGINT, None)
 
+            mock_logger.info.assert_not_called()
+            mock_logger.warning.assert_not_called()
+            mock_logger.error.assert_not_called()
+        assert tableinator.tableinator.shutdown_signum == signal.SIGINT
+
+    def test_announce_logs_recorded_signal_number_from_normal_code(self) -> None:
+        """The receipt is logged once shutdown begins, with the signal number recorded by the handler."""
+        import tableinator.tableinator
+
+        tableinator.tableinator.shutdown_signum = None
+        with patch("tableinator.tableinator.logger") as mock_logger:
+            tableinator.tableinator.announce_shutdown_request()
+            mock_logger.info.assert_not_called()
+
+            signal_handler(signal.SIGINT, None)
+            tableinator.tableinator.announce_shutdown_request()
+
             mock_logger.info.assert_called_once()
+            assert mock_logger.info.call_args.kwargs == {"signum": signal.SIGINT}
 
 
 class TestScheduleConsumerCancellation:
