@@ -33,7 +33,7 @@ def test_dependabot_pull_requests_run_the_ordinary_required_ci_graph() -> None:
     assert "schedule:" in workflow
     assert "workflow_dispatch:" in workflow
     jobs = workflow.split("jobs:\n", 1)[1]
-    assert len(re.findall(r"^  [a-zA-Z0-9_-]+:\s*$", jobs, re.MULTILINE)) == 1
+    assert re.findall(r"^  ([a-zA-Z0-9_-]+):\s*$", jobs, re.MULTILINE) == ["required", "parity"]
     assert "jobs:\n  required:" in workflow
     assert "github.actor" not in workflow.lower()
     assert "dependabot" not in workflow.lower()
@@ -67,6 +67,12 @@ def test_dependabot_pull_requests_run_the_ordinary_required_ci_graph() -> None:
         "groovemap_ci_app_private_key",
     ):
         assert marker not in workflow.lower()
+
+    parity = jobs.split("\n  parity:\n", 1)[1]
+    assert "run: just test-parity" in parity
+    assert "continue-on-error" not in parity
+    assert "retry" not in parity.lower()
+    assert re.findall(r"uses: (\S+)", parity) and all(re.fullmatch(r"[^@\s]+@[0-9a-f]{40}", use) for use in re.findall(r"uses: (\S+)", parity))
 
     pyproject = (ROOT / "pyproject.toml").read_text()
     assert "https://github.com/groovemap-music/python-libraries.git" in pyproject
