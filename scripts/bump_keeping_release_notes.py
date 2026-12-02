@@ -36,6 +36,8 @@ HEADING = re.compile(r"(#{1,6})[ \t]+(.*?)[ \t]*$")
 VERSION_TITLE = re.compile(r"\[?v?\d+\.\d+")
 FENCE = re.compile(r"[ \t]*(`{3,}|~{3,})")
 LIST_ITEM = re.compile(r"(?:[-*+]|\d+[.)])[ \t]")
+LIST_MARKER = re.compile(r"^(?:[-*+]|\d+[.)])[ \t]+")
+SCOPE_PREFIX = re.compile(r"^\*\*[^*]+\*\*:[ \t]*")
 
 
 def headings(lines: Sequence[str]) -> Iterator[tuple[int, int, str]]:
@@ -122,6 +124,12 @@ def unwrapped(lines: Sequence[str]) -> str:
     return " ".join(" ".join(lines).split())
 
 
+def entry_key(text: str) -> str:
+    """Return the words of an unwrapped entry without its list marker or its `- **scope**:` prefix."""
+    text = LIST_MARKER.sub("", text)
+    return SCOPE_PREFIX.sub("", text)
+
+
 def regenerated_entries(version: Sequence[str]) -> dict[str, set[str]]:
     """Map each change-group title of a generated version section to its entries."""
     groups: dict[str, set[str]] = {}
@@ -161,6 +169,20 @@ def release_notes(body: Sequence[str], generated: dict[str, set[str]], types: se
         raise ValueError(
             f"Commitizen did not generate these lines again; move each one under '{NOTES_HEADING}' "
             "(a heading there must be level 4 or lower):\n" + "\n".join(unmatched)
+        )
+    # The commit list is Commitizen's job: a hand-written note that restates one of its entries would
+    # be published twice. Wrapping and the `- **scope**:` prefix do not count; rewording does.
+    generated_keys = {entry_key(text) for texts in generated.values() for text in texts}
+    duplicated: list[str] = []
+    for chunk in chunks:
+        for entry in entries(chunk):
+            text = unwrapped([chunk[index] for index in entry])
+            if entry_key(text) in generated_keys:
+                duplicated.append(f"  {text}")
+    if duplicated:
+        raise ValueError(
+            f"these '{NOTES_HEADING}' lines repeat an entry Commitizen generated for this version; "
+            "drop each one, the commit list already publishes it:\n" + "\n".join(duplicated)
         )
     notes = [line for chunk in chunks for line in ("", *chunk)]
     return ([NOTES_HEADING, *notes] if notes else []), regenerated
