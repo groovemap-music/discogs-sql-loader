@@ -9,7 +9,7 @@ Conventional Commits.
 
 The image now installs its Python packages from `uv.lock`, at the locked versions and hash-verified, instead of resolving the newest releases at build time. Earlier images could differ from the tested lock (for example `pamqp` 6.0.0 where the lock pins 4.0.1). No configuration or schema change is needed.
 
-The published image is now a multi-platform index for `linux/amd64` and `linux/arm64`, so arm64 hosts pull a native image. No configuration change is needed.
+This release publishes the image as a multi-platform index for `linux/amd64` and `linux/arm64`, so arm64 hosts pull a native image. Operators should pin the index digest, not a per-platform digest, when they reference the image. No configuration change is needed.
 
 `groovemap-runtime` is pinned to `c440b6f` (from `89811f4`). Operators will see one change: `db.client.operation.duration`, `db.client.connection.wait_time` and `messaging.client.operation.duration`, including the messaging series this loader records itself, now have seconds-scale histogram buckets (0.1 ms to 60 s). Metric names, units and attributes are unchanged. Their percentiles from earlier releases are not meaningful, and a query whose range spans the upgrade mixes the old and new buckets. A query that hard-codes an old `le` value must be updated. Delivery, batch, PostgreSQL pool and broker behaviour is unchanged, and no configuration or schema change is needed.
 
