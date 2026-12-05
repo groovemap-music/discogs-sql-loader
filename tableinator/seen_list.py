@@ -221,7 +221,9 @@ def restarted_since(opened_at: datetime | None, started_at: datetime) -> bool:
     Such a list was either restarted by an earlier delivery of this same terminal signal, which
     already settled the extraction, or it is already collecting a later extraction's keys. Starting
     it again would gain nothing in the first case and empty the next extraction's list in the
-    second, so it is left alone. A list with no registry row (emptied by a crash) is started.
+    second, so it is left alone. A list with no registry row (emptied by a crash) is started; the
+    loader also re-opens such a list as soon as it sees it, without waiting for this signal
+    (`reopen_lost_lists`).
     """
     return opened_at is not None and opened_at > started_at
 
@@ -242,8 +244,99 @@ async def start_list(cursor: Any, data_type: str, started_at: datetime, logger: 
         )
         return False
     await cursor.execute(sql.SQL("SELECT {start}(%s, %s)").format(start=_function("start")), (LOADER, data_type))
+    _reopened.pop(data_type, None)
     logger.info("👁️ Restarted the seen list for the next extraction", data_type=data_type)
     return True
+
+
+# How often, in seconds, the loader looks for a list whose registry row is gone. A registry row is
+# lost with its list whenever PostgreSQL resets unlogged relations: crash recovery, an immediate
+# shutdown, a restore, or a botched major upgrade (lux, 2026-11-30). Until now only the type's next
+# terminal signal re-opened such a list, a month later and after the next extraction had begun, so
+# that whole reload could never be intact. Re-opened within one interval instead, the list is
+# intact for every extraction that begins more than the clock margin after it.
+DEFAULT_KEEPER_INTERVAL_S = 300.0
+# A re-open TRUNCATEs the list, which waits for the batch transactions appending to it. Give up
+# quickly and try again next interval rather than queue every later append behind the lock.
+KEEPER_LOCK_TIMEOUT = "5s"
+
+# The `opened_at` of each list this process re-opened because its registry row was gone, keyed by
+# data type. A list re-opened while its extraction was still running looks, from the database alone,
+# exactly like one an earlier delivery of the terminal signal already settled: started after the
+# extraction began, no key since. This tells the two apart for `_seen_purge`, so such a reload is
+# still recorded as a veto. A completion restart clears the entry.
+_reopened: dict[str, datetime] = {}
+
+
+def configured_keeper_interval(raw: str | None = None) -> float:
+    """Return ``SEEN_LIST_CHECK_INTERVAL`` in seconds, which must be positive."""
+    value = os.environ.get("SEEN_LIST_CHECK_INTERVAL") if raw is None else raw
+    if value is None or not value.strip():
+        return DEFAULT_KEEPER_INTERVAL_S
+    try:
+        interval = float(value)
+    except ValueError:
+        interval = 0.0
+    if not interval > 0.0:
+        raise ValueError(f"SEEN_LIST_CHECK_INTERVAL must be a positive number of seconds, got {value!r}")
+    return interval
+
+
+def reopened_here(data_type: str, opened_at: datetime | None) -> bool:
+    """Whether this process re-opened DATA_TYPE's list, after a reset, at exactly OPENED_AT."""
+    return opened_at is not None and _reopened.get(data_type) == opened_at
+
+
+async def read_registered(cursor: Any) -> dict[str, datetime]:
+    """Return the start time of every Discogs list that still has its registry row."""
+    await cursor.execute(  # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
+        sql.SQL("SELECT data_type, opened_at FROM {registry} WHERE loader = %s").format(registry=sql.Identifier(SCHEMA, REGISTRY)),
+        (LOADER,),
+    )
+    return {str(row[0]): row[1] for row in await cursor.fetchall()}
+
+
+async def reopen_lost_lists(connection_pool: Any, logger: Any) -> list[str]:
+    """Re-open every list whose registry row is gone, each in its own transaction. Returns them.
+
+    A list with no registry row is never intact (`loader_seen.intact` reads only that row), so
+    `loader_seen.start` here loses nothing a purge could have trusted. It stamps the row with the
+    database's `now()`: an extraction already running began before that and still refuses, as
+    the guard requires, while the next extraction finds the list intact. A failure is logged and
+    left for the next interval.
+    """
+    async with connection_pool.connection() as conn:
+        await conn.set_autocommit(False)
+        async with conn.transaction(), conn.cursor() as cursor:
+            registered = await read_registered(cursor)
+        reopened: list[str] = []
+        for data_type in DATA_TYPES:
+            if data_type in registered:
+                continue
+            try:
+                async with conn.transaction(), conn.cursor() as cursor:
+                    await cursor.execute(  # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
+                        sql.SQL("SET LOCAL lock_timeout = {value}").format(value=sql.Literal(KEEPER_LOCK_TIMEOUT))
+                    )
+                    await cursor.execute(  # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
+                        sql.SQL("SELECT {start}(%s, %s)").format(start=_function("start")), (LOADER, data_type)
+                    )
+                    row = await cursor.fetchone()
+            except Exception as error:
+                logger.error("❌ Could not re-open a seen list that lost its registry row", data_type=data_type, error_type=type(error).__name__)
+                continue
+            opened_at = row[0] if row else None
+            if opened_at is not None:
+                _reopened[data_type] = opened_at
+            reopened.append(data_type)
+            logger.warning(
+                "⚠️ Re-opened a seen list that had lost its registry row (PostgreSQL reset its unlogged "
+                "relations: crash recovery, an immediate shutdown, a restore or an upgrade). An extraction "
+                "already running still cannot purge from it; the next one will find it intact.",
+                data_type=data_type,
+                opened_at=opened_at.isoformat() if opened_at else None,
+            )
+    return reopened
 
 
 @dataclass(frozen=True)

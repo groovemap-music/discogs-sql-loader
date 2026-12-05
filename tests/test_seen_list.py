@@ -15,11 +15,13 @@ import pytest
 from aio_pika.abc import AbstractIncomingMessage
 from common import WriteAdmission
 
+import tableinator.seen_list as seen_list
 import tableinator.tableinator as service
 from tableinator.batch_writer import PostgreSQLBatchWriter
 from tableinator.extraction_latch import ExtractionLatch, LatchRelation
 from tableinator.record_persistence import PostgreSQLRecordPersistence
 from tableinator.seen_list import (
+    DEFAULT_KEEPER_INTERVAL_S,
     DEFAULT_MIN_FRACTION,
     DEFAULT_MODE,
     REQUIRED_FUNCTIONS,
@@ -28,12 +30,15 @@ from tableinator.seen_list import (
     SeenStatus,
     ShadowComparison,
     append_seen,
+    configured_keeper_interval,
     configured_min_fraction,
     configured_mode,
     effective_mode,
     guard_reason,
     list_name,
     probe_seen_lists,
+    reopen_lost_lists,
+    reopened_here,
     restarted_since,
 )
 
@@ -52,6 +57,14 @@ def _text(statement: Any) -> str:
 
 def _statements(cursor: Any) -> list[str]:
     return [_text(call.args[0]) for call in cursor.execute.await_args_list]
+
+
+@pytest.fixture(autouse=True)
+def _no_reopened_lists() -> Any:
+    """Each test starts with no list re-opened by this process."""
+    seen_list._reopened.clear()
+    yield
+    seen_list._reopened.clear()
 
 
 class TestConfiguration:
@@ -276,6 +289,24 @@ class TestSeenPurge:
         assert not any("DELETE" in s or "start" in s for s in _statements(cursor))
 
     @pytest.mark.asyncio
+    async def test_a_list_re_opened_here_while_the_extraction_ran_is_a_veto_not_settled(
+        self, mock_async_pool: Any, mock_postgres_connection: Any
+    ) -> None:
+        # Re-opened after a reset, with no key since: from the database alone it looks settled.
+        reopened_at = STARTED + timedelta(hours=1)
+        seen_list._reopened["releases"] = reopened_at
+        cursor = mock_postgres_connection.cursor.return_value
+        cursor.fetchone.side_effect = [(reopened_at, False, 0)]
+        logger = MagicMock()
+        veto = await _persistence(mock_async_pool, mock_postgres_connection, SeenMode.SEEN, logger).purge_stale_rows("releases", STARTED_AT, 100)
+        assert veto is not None
+        assert "not intact" in veto
+        assert not any("DELETE" in s or "start" in s for s in _statements(cursor))
+        skipped = logger.warning.call_args
+        assert "cannot be trusted" in skipped.args[0]
+        assert skipped.kwargs["opened_at"] == reopened_at.isoformat()
+
+    @pytest.mark.asyncio
     async def test_the_delete_cap_refuses_but_still_restarts(self, mock_async_pool: Any, mock_postgres_connection: Any) -> None:
         cursor = mock_postgres_connection.cursor.return_value
         cursor.fetchone.side_effect = [(STARTED - timedelta(days=30), True, 100), (1000, 950), (STARTED - timedelta(days=30),)]
@@ -336,6 +367,20 @@ class TestShadowPurge:
         assert logged.kwargs["matches"] is True
         assert logged.kwargs["seen_ratio"] == 1.0
         assert logged.kwargs["guard"] is None
+        assert logged.kwargs["opened_at"] == (STARTED - timedelta(days=30)).isoformat()
+
+    @pytest.mark.asyncio
+    async def test_a_list_without_its_registry_row_logs_a_null_opened_at(self, mock_async_pool: Any, mock_postgres_connection: Any) -> None:
+        # What lux's December reload logged, plus the start time that tells "lost" from "late".
+        cursor = mock_postgres_connection.cursor.return_value
+        cursor.fetchone.side_effect = [(None, False, 100), (False, 200, 5, 5, 0, 0, [], []), (200,), (5,), (None,)]
+        logger = MagicMock()
+        with patch("tableinator.record_persistence.purge_document_graph", new=AsyncMock()):
+            await _persistence(mock_async_pool, mock_postgres_connection, SeenMode.SHADOW, logger).purge_stale_rows("releases", STARTED_AT, 100)
+        logged = next(call for call in logger.warning.call_args_list if "shadow" in call.args[0])
+        assert logged.kwargs["intact"] is False
+        assert logged.kwargs["opened_at"] is None
+        assert "not intact" in logged.kwargs["guard"]
 
     @pytest.mark.asyncio
     async def test_a_difference_is_a_warning(self, mock_async_pool: Any, mock_postgres_connection: Any) -> None:
@@ -524,3 +569,143 @@ def test_started_at_without_a_zone_is_utc() -> None:
     from tableinator.record_persistence import _parse_started_at
 
     assert _parse_started_at("2026-11-01T00:00:00") == datetime(2026, 11, 1, tzinfo=UTC)
+
+
+class TestReopenLostLists:
+    """A PostgreSQL reset takes the registry rows with the lists; the loader re-opens them early."""
+
+    def test_the_interval_defaults_and_parses(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        assert configured_keeper_interval("") == DEFAULT_KEEPER_INTERVAL_S == 300.0
+        monkeypatch.setenv("SEEN_LIST_CHECK_INTERVAL", "60")
+        assert configured_keeper_interval() == 60.0
+
+    @pytest.mark.parametrize("raw", ["0", "-5", "often"])
+    def test_a_non_positive_interval_is_an_error(self, raw: str) -> None:
+        with pytest.raises(ValueError, match="SEEN_LIST_CHECK_INTERVAL"):
+            configured_keeper_interval(raw)
+
+    @pytest.mark.asyncio
+    async def test_registered_lists_are_left_alone(self, mock_async_pool: Any, mock_postgres_connection: Any) -> None:
+        cursor = mock_postgres_connection.cursor.return_value
+        cursor.fetchall.return_value = [(data_type, STARTED) for data_type in ("artists", "labels", "masters", "releases")]
+        assert await reopen_lost_lists(mock_async_pool(mock_postgres_connection), MagicMock()) == []
+        statements = _statements(cursor)
+        assert statements == ['SELECT data_type, opened_at FROM "loader_seen"."lists" WHERE loader = %s']
+        assert seen_list._reopened == {}
+
+    @pytest.mark.asyncio
+    async def test_only_lists_without_a_registry_row_are_re_opened(self, mock_async_pool: Any, mock_postgres_connection: Any) -> None:
+        reopened_at = STARTED + timedelta(days=3)
+        cursor = mock_postgres_connection.cursor.return_value
+        cursor.fetchall.return_value = [("artists", STARTED), ("masters", STARTED)]
+        cursor.fetchone.return_value = (reopened_at,)
+        logger = MagicMock()
+        assert await reopen_lost_lists(mock_async_pool(mock_postgres_connection), logger) == ["labels", "releases"]
+        statements = _statements(cursor)
+        assert statements[1:] == ["SET LOCAL lock_timeout = '5s'", 'SELECT "loader_seen"."start"(%s, %s)'] * 2
+        started = [call.args[1] for call in cursor.execute.await_args_list if "start" in _text(call.args[0])]
+        assert started == [("discogs", "labels"), ("discogs", "releases")]
+        assert seen_list._reopened == {"labels": reopened_at, "releases": reopened_at}
+        assert reopened_here("labels", reopened_at)
+        assert not reopened_here("labels", reopened_at + timedelta(seconds=1))
+        assert not reopened_here("artists", STARTED)
+        assert [call.kwargs["data_type"] for call in logger.warning.call_args_list] == ["labels", "releases"]
+        assert "lost its registry row" in logger.warning.call_args.args[0]
+        # Each re-open is its own transaction, after the registry read's.
+        assert mock_postgres_connection.transaction.call_count == 3
+
+    @pytest.mark.asyncio
+    async def test_a_failed_re_open_is_logged_and_the_rest_still_run(self, mock_async_pool: Any, mock_postgres_connection: Any) -> None:
+        cursor = mock_postgres_connection.cursor.return_value
+        cursor.fetchall.return_value = [("artists", STARTED), ("masters", STARTED)]
+        cursor.fetchone.return_value = (STARTED,)
+        calls = 0
+
+        async def execute(*_args: Any) -> None:
+            nonlocal calls
+            calls += 1
+            if calls == 2:  # the first re-open's lock_timeout: say the list stayed locked
+                raise RuntimeError("lock timeout")
+
+        cursor.execute.side_effect = execute
+        logger = MagicMock()
+        assert await reopen_lost_lists(mock_async_pool(mock_postgres_connection), logger) == ["releases"]
+        assert logger.error.call_args.kwargs == {"data_type": "labels", "error_type": "RuntimeError"}
+        assert seen_list._reopened == {"releases": STARTED}
+
+    @pytest.mark.asyncio
+    async def test_a_completion_restart_forgets_the_re_open(self, mock_async_pool: Any, mock_postgres_connection: Any) -> None:
+        seen_list._reopened["releases"] = STARTED - timedelta(days=1)
+        cursor = mock_postgres_connection.cursor.return_value
+        cursor.fetchone.return_value = (STARTED - timedelta(days=1),)
+        await _persistence(mock_async_pool, mock_postgres_connection, SeenMode.SEEN).start_seen_list("releases", STARTED_AT)
+        assert _statements(cursor)[-1] == 'SELECT "loader_seen"."start"(%s, %s)'
+        assert seen_list._reopened == {}
+
+
+class TestSeenListKeeper:
+    @pytest.mark.asyncio
+    async def test_touch_mode_never_checks(self) -> None:
+        with (
+            patch.object(service, "connection_pool", MagicMock()),
+            patch.object(service, "write_admission", WriteAdmission(1)),
+            patch.object(service, "seen_mode", SeenMode.TOUCH),
+            patch.object(service, "reopen_lost_lists", new=AsyncMock()) as reopen,
+        ):
+            assert await service.keep_seen_lists() == []
+        reopen.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", [SeenMode.SHADOW, SeenMode.SEEN])
+    async def test_appending_modes_re_open_lost_lists_under_admission(self, mode: SeenMode) -> None:
+        pool = MagicMock()
+        admission = WriteAdmission(1)
+        with (
+            patch.object(service, "connection_pool", pool),
+            patch.object(service, "write_admission", admission),
+            patch.object(service, "seen_mode", mode),
+            patch.object(service, "reopen_lost_lists", new=AsyncMock(return_value=["labels"])) as reopen,
+        ):
+            assert await service.keep_seen_lists() == ["labels"]
+        assert reopen.await_args.args[0] is pool
+
+    @pytest.mark.asyncio
+    async def test_a_failed_check_is_logged_and_never_raises(self) -> None:
+        with (
+            patch.object(service, "connection_pool", MagicMock()),
+            patch.object(service, "write_admission", WriteAdmission(1)),
+            patch.object(service, "seen_mode", SeenMode.SHADOW),
+            patch.object(service, "reopen_lost_lists", new=AsyncMock(side_effect=RuntimeError("down"))),
+            patch.object(service, "logger") as logger,
+        ):
+            assert await service.keep_seen_lists() == []
+        assert "registry" in logger.error.call_args.args[0]
+
+    @pytest.mark.asyncio
+    async def test_without_a_pool_nothing_is_checked(self) -> None:
+        with (
+            patch.object(service, "connection_pool", None),
+            patch.object(service, "seen_mode", SeenMode.SEEN),
+            patch.object(service, "reopen_lost_lists", new=AsyncMock()) as reopen,
+        ):
+            assert await service.keep_seen_lists() == []
+        reopen.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_the_keeper_checks_every_interval_until_shutdown(self) -> None:
+        checks = 0
+
+        async def keep() -> list[str]:
+            nonlocal checks
+            checks += 1
+            if checks == 2:
+                service.shutdown_requested = True
+            return []
+
+        with (
+            patch.object(service, "seen_keeper_interval", 0.0),
+            patch.object(service, "shutdown_requested", False),
+            patch.object(service, "keep_seen_lists", new=keep),
+        ):
+            await service.seen_list_keeper()
+        assert checks == 2

@@ -80,12 +80,15 @@ from tableinator.queue_names import (
 )
 from tableinator.record_persistence import PostgreSQLRecordPersistence
 from tableinator.seen_list import (
+    DEFAULT_KEEPER_INTERVAL_S,
     DEFAULT_MIN_FRACTION,
     SeenMode,
+    configured_keeper_interval,
     configured_min_fraction,
     configured_mode,
     effective_mode,
     probe_seen_lists,
+    reopen_lost_lists,
 )
 
 
@@ -160,6 +163,8 @@ PURGE_MAX_DELETE_FRACTION = float(
 # the loader touches. See tableinator.seen_list and docs/database-schema.md.
 seen_mode: SeenMode = SeenMode.TOUCH
 seen_min_fraction: float = DEFAULT_MIN_FRACTION
+# How often the keeper re-opens a list whose registry row a PostgreSQL reset took with it.
+seen_keeper_interval: float = DEFAULT_KEEPER_INTERVAL_S
 
 # ── gm-discogs-sql-loader-2eg.3: the derived-relation refresh ────────────────
 # The counter, degree, and genre-aggregate relations are whole-catalog sums over the edge
@@ -1385,6 +1390,35 @@ async def purge_stale_rows(data_type: str, started_at: str, record_count: int | 
         return await record_persistence().purge_stale_rows(data_type, started_at, record_count)
 
 
+async def keep_seen_lists() -> list[str]:
+    """Re-open every seen list whose registry row is gone, once. Never raises.
+
+    PostgreSQL empties unlogged relations, the lists and their registry alike, on crash recovery,
+    an immediate shutdown, a restore or a botched upgrade. Re-opening only at the type's next
+    terminal signal cost lux's whole December reload: the next extraction had begun by then. See
+    `tableinator.seen_list.reopen_lost_lists` for why a re-open can never make a list intact for
+    an extraction that was already running.
+    """
+    if connection_pool is None or not seen_mode.appends:
+        return []
+    admission = write_admission
+    if admission is None:
+        return []
+    try:
+        async with admission.slot():
+            return await reopen_lost_lists(connection_pool, logger)
+    except Exception as error:
+        logger.error("❌ Could not check the seen lists' registry", error_type=type(error).__name__)
+        return []
+
+
+async def seen_list_keeper() -> None:
+    """Run `keep_seen_lists` every `seen_keeper_interval` seconds, for the process's lifetime."""
+    while not shutdown_requested:
+        await asyncio.sleep(seen_keeper_interval)
+        await keep_seen_lists()
+
+
 async def start_seen_list(data_type: str, started_at: str) -> None:
     """Restart the type's seen list after its extraction settled without a purge (a veto)."""
     if connection_pool is None or not seen_mode.appends:
@@ -1987,7 +2021,8 @@ async def main() -> None:
         durable_refresh_recovery_task, \
         durable_refresh_paused, \
         seen_mode, \
-        seen_min_fraction
+        seen_min_fraction, \
+        seen_keeper_interval
 
     # Set up signal handlers for graceful shutdown
     signal.signal(signal.SIGINT, signal_handler)
@@ -2027,6 +2062,7 @@ async def main() -> None:
     try:
         requested_seen_mode = configured_mode()
         seen_min_fraction = configured_min_fraction()
+        seen_keeper_interval = configured_keeper_interval()
     except ValueError as e:
         logger.error("❌ Invalid reload seen-list configuration", error=str(e))
         raise StartupFailure("invalid reload seen-list configuration") from e
@@ -2077,6 +2113,9 @@ async def main() -> None:
         # gm-discogs-sql-loader-g77f: read-only as well. Without the schema the loader touches.
         schema_present = requested_seen_mode is not SeenMode.TOUCH and await probe_seen_lists(connection_pool, logger)
         seen_mode = effective_mode(requested_seen_mode, schema_present, logger)
+        # A reset while this service was down (a crash, a restore, an upgrade) is repaired now,
+        # before any extraction is consumed, rather than at the type's next terminal signal.
+        await keep_seen_lists()
         # The gauge lives in this process, so a restart must not read as the problem going away.
         for data_type in DATA_TYPES:
             await report_purge_vetoes(data_type)
@@ -2263,6 +2302,7 @@ async def main() -> None:
             batch_flush_task = asyncio.create_task(batch_processor.periodic_flush())
             batch_stall_task = asyncio.create_task(batch_stall_reporter())
             logger.info("🔄 Started batch processor periodic flush task")
+        seen_keeper_task = asyncio.create_task(seen_list_keeper()) if seen_mode.appends else None
 
         try:
             # Check for shutdown periodically
@@ -2313,6 +2353,10 @@ async def main() -> None:
                 batch_stall_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await batch_stall_task
+            if seen_keeper_task:
+                seen_keeper_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await seen_keeper_task
             if batch_processor:
                 batch_processor.shutdown()
                 try:
