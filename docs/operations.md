@@ -102,6 +102,7 @@ preferred for deployed containers.
 | --- | --- | --- |
 | `SEEN_LIST_MODE` | `shadow` | `touch`, `shadow`, or `seen`; see [Reload seen lists](#reload-seen-lists). Without database-schema's `loader_seen` schema the loader runs `touch` whatever this says. An unknown value fails startup |
 | `SEEN_MIN_FRACTION` | `0.95` | `seen` mode skips the purge when the list holds fewer distinct ids than this share of the extractor's `record_counts` for the type. Must lie in (0, 1]; calibrate it from the `seen_ratio` the shadow reload logs |
+| `SEEN_LIST_CHECK_INTERVAL` | `300` | Seconds between the loader's checks for a list whose registry row is gone; see [Reload seen lists](#reload-seen-lists). Must be positive |
 
 ### Logging
 
@@ -216,7 +217,8 @@ deployed before the schema. The probe runs once: after applying the schema, rest
 the loader logs `discogs_<type>_shadow: the seen purge matches the touch purge` at info, or
 `... differs from the touch purge` at warning, with `intact`, `total_rows`, `touch_purge`,
 `seen_purge`, `refreshed_not_seen`, `seen_not_refreshed`, samples of each difference,
-`seen_keys`, `record_count`, `seen_ratio`, and `guard` (why `seen` mode would skip this purge,
+`seen_keys`, `record_count`, `seen_ratio`, `opened_at` (when the list was last started, null when
+its registry row is gone), and `guard` (why `seen` mode would skip this purge,
 or null). The comparison never deletes anything, and a failure in it is logged and does not stop
 the touch purge. The first extraction that began before the schema was applied reports
 `intact: false`: it proves nothing, so the shadow reload is the next full one.
@@ -242,6 +244,19 @@ vetoed, or skipped by a guard), the loader calls `loader_seen.start` for that ty
 purge's own transaction when it purges. A list already restarted since the extraction began is
 left alone, so a redelivered `extraction_complete` neither purges again nor empties the next
 extraction's list.
+
+**Re-opening a list PostgreSQL reset.** The lists and `loader_seen.lists` are unlogged, so crash
+recovery, an immediate shutdown, a restore or a botched major upgrade empties them together, and
+a list with no registry row is never intact. At startup and every `SEEN_LIST_CHECK_INTERVAL`
+seconds the loader looks for a Discogs list with no registry row and calls `loader_seen.start`
+for it, logging `Re-opened a seen list that had lost its registry row` at warning with its new
+`opened_at`. That stamp is the database's `now()`, so an extraction already running still finds
+the list not intact and still refuses, while every extraction that begins more than the
+15-minute clock margin later finds it intact. Before this, only the type's next
+`extraction_complete` re-opened the list. lux's December 2026 reload lost its proof that way: the
+2026-11-30 PostgreSQL 19 upgrade incident reset the registry, the MusicBrainz loader re-opened
+its lists at its next completion on 2026-12-01, and the Discogs lists stayed unregistered until
+the 2026-12-02 extraction, which had begun at 04:30Z, had finished.
 
 **Rolling back** is `SEEN_LIST_MODE=touch` (or `shadow`) and a restart. The first purge after
 switching back must follow a reload that ran with the touch on. A purge right after a reload that

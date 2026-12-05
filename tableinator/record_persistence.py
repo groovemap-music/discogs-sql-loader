@@ -16,6 +16,7 @@ from tableinator.seen_list import (
     guard_reason,
     read_shadow,
     read_status,
+    reopened_here,
     restarted_since,
     set_purge_work_mem,
     start_list,
@@ -187,6 +188,9 @@ class PostgreSQLRecordPersistence:
         fields = {
             "data_type": data_type,
             "started_at": started_at_dt.isoformat(),
+            # When the list was last started, or None when its registry row is gone. `intact` needs
+            # it at least the clock margin before `started_at`.
+            "opened_at": status.opened_at.isoformat() if status.opened_at else None,
             "matches": shadow.matches,
             "intact": shadow.intact,
             "total_rows": shadow.total_rows,
@@ -218,8 +222,10 @@ class PostgreSQLRecordPersistence:
         status = await read_status(cursor, data_type, started_at_dt)
         reason = guard_reason(status, record_count, self.seen_min_fraction)
         if reason is not None:
-            if not status.intact and restarted_since(status.opened_at, started_at_dt) and status.seen_keys == 0:
-                # An earlier delivery of this signal purged and restarted the list.
+            settled = restarted_since(status.opened_at, started_at_dt) and not reopened_here(data_type, status.opened_at)
+            if not status.intact and settled and status.seen_keys == 0:
+                # An earlier delivery of this signal purged and restarted the list. Not a list this
+                # process re-opened after a reset while the extraction ran: that one is a veto.
                 self.logger.info(
                     f"✅ The {data_type} seen list was already settled for this extraction — nothing to purge",
                     data_type=data_type,
@@ -230,6 +236,7 @@ class PostgreSQLRecordPersistence:
                 data_type=data_type,
                 reason=reason,
                 intact=status.intact,
+                opened_at=status.opened_at.isoformat() if status.opened_at else None,
                 seen_keys=status.seen_keys,
                 record_count=record_count,
             )
