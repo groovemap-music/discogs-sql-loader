@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   required:
-    uses: groovemap-music/automation/.github/workflows/reusable-ci.yml@9c0473aa7042f4cd78939d4a4e8254af879c501d
+    uses: groovemap-music/automation/.github/workflows/reusable-ci.yml@233a6a1d2c29f8c8fe6a7c36b19dc385936a044c
     with:
       runner: ubuntu-24.04
       language: python

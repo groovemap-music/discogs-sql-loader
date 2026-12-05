@@ -1,13 +1,69 @@
 """Static contracts for immutable, fail-closed repository automation."""
 
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
 
 ROOT = Path(__file__).parent.parent
-AUTOMATION_CI_REVISION = "9c0473aa7042f4cd78939d4a4e8254af879c501d"
-AUTOMATION_RELEASE_REVISION = "d55ef787d397054b781473162aa6d475a9f376d9"
+AUTOMATION_CI_REVISION = "233a6a1d2c29f8c8fe6a7c36b19dc385936a044c"
+AUTOMATION_RELEASE_REVISION = "233a6a1d2c29f8c8fe6a7c36b19dc385936a044c"
 PYTHON_LIBRARIES_REVISION = "c440b6f8c23850ab20eb2851d4603cb63a58ce91"
+
+# Shared capabilities from automation docs/justfile-contract.md, the set the provider validator
+# accepts without a declaration.
+SHARED_RECIPES = {
+    "audit",
+    "build",
+    "bump",
+    "bump-preview",
+    "check",
+    "coverage",
+    "default",
+    "format",
+    "format-check",
+    "image",
+    "install-check",
+    "license-check",
+    "lint",
+    "release-dry-run",
+    "secret-scan",
+    "setup",
+    "test",
+    "typecheck",
+}
+# Recipes beyond the shared vocabulary, declared per automation docs/justfile-contract.md
+# ("Repository-specific extensions"). Extensions stay local to this repository.
+REPOSITORY_EXTENSIONS = {
+    "benchmark-first-load",
+    "benchmark-poison",
+    "benchmark-write-path",
+    "contract-check",
+    "hygiene",
+    "prepare-runtime-wheel",
+    "source-check",
+    "test-admission-integration",
+    "test-consumer-recovery",
+    "test-integration",
+    "test-parity",
+}
+
+
+def test_justfile_exposes_only_shared_capabilities_and_declared_extensions() -> None:
+    just_executable = shutil.which("just")
+    assert just_executable is not None, "just must be installed to list the Justfile recipes"
+    summary = subprocess.run(  # noqa: S603 - fixed argv; the executable is resolved from the PATH
+        [just_executable, "--summary"], cwd=ROOT, check=True, capture_output=True, text=True
+    ).stdout
+    recipes = set(summary.split())
+
+    assert not SHARED_RECIPES & REPOSITORY_EXTENSIONS
+    assert recipes == SHARED_RECIPES | REPOSITORY_EXTENSIONS
+    justfile = (ROOT / "Justfile").read_text()
+    assert "hygiene *args:" in justfile
+    assert "just hygiene --fetch" in justfile.split("\nsetup:\n", 1)[1].split("\n\n", 1)[0]
+    assert '(hygiene "--base" "origin/main")' in justfile.split("\nsource-check:", 1)[1].split("\n", 1)[0]
 
 
 def test_reusable_workflows_are_immutably_pinned() -> None:
