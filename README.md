@@ -35,10 +35,12 @@ stack. Build and inspect the repository-owned image with `just image`. The publi
 image name is `ghcr.io/groovemap-music/discogs-sql-loader`; tag releases publish it as a
 `linux/amd64` and `linux/arm64` multi-platform index.
 
+`just setup` also fetches the publication-hygiene script that CI runs, pinned to the
+`reusable-ci.yml` revision in `.github/workflows/ci.yml`; `just check` runs it offline.
 `just check` checks formatting, lints the source, verifies promoted contracts, scans for
-secrets, type-checks, runs the mocked unit and regression suite with coverage, builds
-and installs the wheel, checks licenses, and previews the next version. Tests do not
-connect to live PostgreSQL or RabbitMQ services.
+secrets, rejects committed bytecode and local home paths, type-checks, runs the mocked unit
+and regression suite with coverage, builds and installs the wheel, checks licenses, and
+previews the next version. Tests do not connect to live PostgreSQL or RabbitMQ services.
 
 Run `just test-integration` to run the PostgreSQL-backed suites against a pinned,
 disposable PostgreSQL 19 container, then `just test-consumer-recovery`, which proves
