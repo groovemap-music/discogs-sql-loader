@@ -3,6 +3,16 @@
 All notable changes to this repository will be recorded here by Commitizen from
 Conventional Commits.
 
+## v0.7.1 (2026-12-06)
+
+### Release notes
+
+The loader now re-opens a seen list whose registry row is gone at startup and every `SEEN_LIST_CHECK_INTERVAL` seconds (default 300), instead of waiting for the type's next `extraction_complete`. `loader_seen` is unlogged, so a PostgreSQL crash recovery, immediate shutdown, restore or major upgrade empties the registry. Before this, the reload after such a reset could never be proven intact, and `seen` mode had to skip its purge. That is what happened on lux after the 2026-11-30 PostgreSQL 19 upgrade. The re-opened list is stamped with the database's `now()`, so an extraction already running still finds it not intact: the guard is unchanged. `SEEN_LIST_CHECK_INTERVAL` must be a positive number of seconds, and any other value fails startup. No schema change is needed.
+
+### Fix
+
+- **seen-list**: re-open a list whose registry row a PostgreSQL reset took
+
 ## v0.7.0 (2026-12-01)
 
 ### Release notes
