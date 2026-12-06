@@ -28,15 +28,17 @@ hygiene *args:
       echo "ERROR .github/workflows/*.yml must pin reusable-ci.yml to exactly one full commit SHA" >&2
       exit 2
     fi
-    cache="$(git rev-parse --git-path publication-hygiene)"
+    cache="$(git rev-parse --git-common-dir)/publication-hygiene"
     script="$cache/$pin.py"
     if [[ "${1:-}" == --fetch ]]; then
       if [[ ! -s "$script" ]]; then
         mkdir -p "$cache"
-        git init --quiet --bare "$cache/source"
-        git --git-dir="$cache/source" fetch --quiet --depth=1 --no-tags https://github.com/groovemap-music/automation.git "$pin"
-        git --git-dir="$cache/source" show "$pin:scripts/publication-hygiene.py" > "$script.partial"
-        mv "$script.partial" "$script"
+        work="$(mktemp -d "$cache/fetch.XXXXXX")"
+        trap 'rm -rf "$work"' EXIT
+        git init --quiet --bare "$work/source"
+        git --git-dir="$work/source" fetch --quiet --depth=1 --no-tags https://github.com/groovemap-music/automation.git "$pin"
+        git --git-dir="$work/source" show "$pin:scripts/publication-hygiene.py" > "$work/script.py"
+        mv "$work/script.py" "$script"
       fi
       exit 0
     fi
