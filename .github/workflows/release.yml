@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   release:
-    uses: groovemap-music/automation/.github/workflows/reusable-release.yml@d55ef787d397054b781473162aa6d475a9f376d9
+    uses: groovemap-music/automation/.github/workflows/reusable-release.yml@233a6a1d2c29f8c8fe6a7c36b19dc385936a044c
     with:
       repository-name: discogs-sql-loader
       setup-command: just setup
