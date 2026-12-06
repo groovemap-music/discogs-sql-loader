@@ -13,6 +13,9 @@ What they prove, for gm-discogs-sql-loader-g77f:
   and their graph rows;
 - a list lost to a real crash, a partial list below the guard, and a redelivered signal purge
   nothing, and no live row is deleted in any of them;
+- a registry lost to a real crash BETWEEN reloads (lux, 2026-11-30) costs the next, uninterrupted
+  reload its proof unless the loader re-opens the list first, and re-opening it never makes the
+  extraction already running intact (gm-discogs-sql-loader-36tn);
 - WAL and rewritten tuples of an unchanged reload, touch against seen.
 """
 
@@ -40,7 +43,7 @@ from tableinator.batch_writer import PostgreSQLBatchWriter
 from tableinator.extraction_latch import probe_latch_relation, purge_was_vetoed, record_purge_veto
 from tableinator.media import media_for_release
 from tableinator.record_persistence import PostgreSQLRecordPersistence
-from tableinator.seen_list import SeenMode, probe_seen_lists, read_shadow
+from tableinator.seen_list import DATA_TYPES, SeenMode, probe_seen_lists, read_shadow, read_status, reopen_lost_lists
 
 
 if TYPE_CHECKING:
@@ -433,22 +436,12 @@ async def test_an_unchanged_reload_writes_almost_nothing_after_the_switch(dsn: s
     assert seen["wal_without_hint_fpi_per_row"] < touch["wal_without_hint_fpi_per_row"] / 100
 
 
-# Last in the file, after the WAL measurement: crash recovery leaves this cluster logging full
-# page images for hint bits on the next reload's pages for a while, which would charge the seen
-# reload WAL a long-running lux does not pay. pytest runs a file's tests in order.
-async def test_a_list_lost_to_a_real_crash_purges_nothing(dsn: str) -> None:
-    pool = await _pool(dsn)
-    try:
-        async with pool.connection() as conn:
-            if not await _value(conn, "SELECT rolsuper FROM pg_roles WHERE rolname = current_user"):
-                pytest.skip("crashing the server needs a superuser")
-        started_at, _gone = await _reload_with_every_path(dsn, pool, SeenMode.SEEN)
-        before = await _rows(dsn)
-    finally:
-        await pool.close()
+async def _crash(dsn: str) -> None:
+    """Crash the server and wait for crash recovery, which empties every unlogged relation.
 
-    # SIGKILL one backend: the postmaster treats it as a crash and runs crash recovery, which
-    # resets every unlogged relation, the lists and their registry, to empty.
+    SIGKILL one backend: the postmaster treats it as a crash and runs crash recovery, which resets
+    every unlogged relation, the lists and their registry, to empty. Needs a superuser.
+    """
     async with await psycopg.AsyncConnection.connect(dsn, autocommit=True) as killer:
         victim = await psycopg.AsyncConnection.connect(dsn, autocommit=True)
         pid = await _value(victim, "SELECT pg_backend_pid()")
@@ -464,11 +457,84 @@ async def test_a_list_lost_to_a_real_crash_purges_nothing(dsn: str) -> None:
         except psycopg.OperationalError:
             await asyncio.sleep(0.5)
 
+
+async def _skip_without_superuser(dsn: str) -> None:
+    async with await psycopg.AsyncConnection.connect(dsn) as conn:
+        if not await _value(conn, "SELECT rolsuper FROM pg_roles WHERE rolname = current_user"):
+            pytest.skip("crashing the server needs a superuser")
+
+
+async def _reset_between_reloads(dsn: str, *, keeper: bool) -> tuple[datetime, set[str]]:
+    """Settle one reload, crash, then run the next one uninterrupted. Returns (started_at, gone).
+
+    lux, 2026-11-30 to 2026-12-02: the November extraction settled and restarted the list; the
+    PostgreSQL 19 upgrade incident reset the unlogged registry with the lists; the December
+    extraction began a day and a half later and ran without a crash. KEEPER runs the loader's
+    re-open check between the reset and the extraction, as its interval would have.
+    """
+    pool = await _pool(dsn)
+    try:
+        await _write(pool, SeenMode.SHADOW, [_release(data_id) for data_id in _ids(1, 120)])
+    finally:
+        await pool.close()
+    async with await psycopg.AsyncConnection.connect(dsn, autocommit=True) as conn:
+        # The previous extraction settled: its terminal signal restarted the list.
+        await conn.execute("SELECT loader_seen.start('discogs', %s)", (TABLE,))
+
+    await _crash(dsn)
+    assert await _list_state(dsn) == (None, 0)
+
+    pool = await _pool(dsn)
+    try:
+        if keeper:
+            assert await reopen_lost_lists(pool, MagicMock()) == list(DATA_TYPES)  # a crash resets all four
+        async with await psycopg.AsyncConnection.connect(dsn, autocommit=True) as conn:
+            # A day passes. The re-open, if any, happened long before the extraction began.
+            await conn.execute(
+                "UPDATE loader_seen.lists SET opened_at = opened_at - interval '1 day' WHERE loader = 'discogs' AND data_type = %s",
+                (TABLE,),
+            )
+            await conn.execute(sql.SQL("UPDATE {} SET updated_at = now() - interval '30 days'").format(sql.Identifier(TABLE)))
+            started_at = await _value(conn, "SELECT now() - interval '1 minute'")
+        # The next extraction, uninterrupted: 1-100 unchanged, 101-120 gone upstream.
+        await _write(pool, SeenMode.SHADOW, [_release(data_id) for data_id in _ids(1, 100)])
+    finally:
+        await pool.close()
+    return started_at, set(_ids(101, 120))
+
+
+async def _shadow_and_status(dsn: str, started_at: datetime) -> tuple[Any, Any]:
+    pool = await _pool(dsn)
+    try:
+        async with pool.connection() as conn, conn.cursor() as cursor:
+            return await read_shadow(cursor, TABLE, started_at), await read_status(cursor, TABLE, started_at)
+    finally:
+        await pool.close()
+
+
+# Last in the file, after the WAL measurement: crash recovery leaves this cluster logging full
+# page images for hint bits on the next reload's pages for a while, which would charge the seen
+# reload WAL a long-running lux does not pay. pytest runs a file's tests in order.
+async def test_a_list_lost_to_a_real_crash_purges_nothing(dsn: str) -> None:
+    await _skip_without_superuser(dsn)
+    pool = await _pool(dsn)
+    try:
+        started_at, _gone = await _reload_with_every_path(dsn, pool, SeenMode.SEEN)
+        before = await _rows(dsn)
+    finally:
+        await pool.close()
+
+    await _crash(dsn)
+
     assert await _rows(dsn) == before
     assert await _list_state(dsn) == (None, 0)
 
     pool = await _pool(dsn)
     try:
+        # The keeper finds the list unregistered and re-opens it while this extraction is still
+        # unsettled. That must not make this extraction's list intact, and with no key since, the
+        # purge must not mistake it for one an earlier delivery already settled.
+        assert await reopen_lost_lists(pool, MagicMock()) == list(DATA_TYPES)  # a crash resets all four
         persistence = _persistence(pool, SeenMode.SEEN)
         veto = await persistence.purge_stale_rows(TABLE, started_at.isoformat(), 111)
         assert veto is not None
@@ -482,3 +548,31 @@ async def test_a_list_lost_to_a_real_crash_purges_nothing(dsn: str) -> None:
             assert await _value(conn, "SELECT loader_seen.intact('discogs', %s, now() + interval '16 minutes')", (TABLE,)) is True
     finally:
         await pool.close()
+
+
+async def test_a_registry_lost_between_reloads_costs_the_next_reload_its_proof(dsn: str) -> None:
+    """The December reload on lux, reproduced: every id seen, both purges equal, and not intact."""
+    await _skip_without_superuser(dsn)
+    started_at, gone = await _reset_between_reloads(dsn, keeper=False)
+
+    shadow, status = await _shadow_and_status(dsn, started_at)
+    assert status.opened_at is None
+    assert status.seen_keys == 100
+    assert shadow.refreshed_not_seen == 0
+    assert shadow.seen_not_refreshed == 0
+    assert shadow.touch_purge == shadow.seen_purge == len(gone)
+    assert shadow.intact is False
+    assert not shadow.matches
+
+
+async def test_the_keeper_re_opens_a_registry_lost_between_reloads_so_the_next_reload_is_intact(dsn: str) -> None:
+    await _skip_without_superuser(dsn)
+    started_at, gone = await _reset_between_reloads(dsn, keeper=True)
+
+    shadow, status = await _shadow_and_status(dsn, started_at)
+    assert status.opened_at is not None
+    assert status.opened_at < started_at
+    assert status.seen_keys == 100
+    assert shadow.intact is True
+    assert shadow.touch_purge == shadow.seen_purge == len(gone)
+    assert shadow.matches
