@@ -261,7 +261,7 @@ wheels = [
 
 [[package]]
 name = "commitizen"
-version = "4.20.0"
+version = "4.20.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "argcomplete" },
@@ -277,9 +277,9 @@ dependencies = [
     { name = "termcolor" },
     { name = "tomlkit" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/d7/c2/b8346b83249a54d0ab215c0fe48dcab8eb1335b5be353d03e65543adc13d/commitizen-4.20.0.tar.gz", hash = "sha256:268c9251be6a43362511b3451389cf52a09ae0915a638ae71ac41fbe5338e74e", size = 74129, upload-time = "2026-11-23T07:54:05.08Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/66/fa/17c417067f178119ebf6325155a0f3ff65e67407e32b375ea08cfa8ca22c/commitizen-4.20.1.tar.gz", hash = "sha256:352833227ae3a34e5f892e94cc9499737b3d0f1ca985353340946fb470ced7bd", size = 74248, upload-time = "2026-11-24T08:11:37.792Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/dd/55/6e0816fdb1797d5f8ff3a176005adc3c71681f5f56af7f084bf88705c97c/commitizen-4.20.0-py3-none-any.whl", hash = "sha256:9e14ce2a9c0d5d5c5fcbee2c02362dead296d62d2d364f956e3e02f25dfd650f", size = 92362, upload-time = "2026-11-23T07:54:03.678Z" },
+    { url = "https://files.pythonhosted.org/packages/a3/b1/dfceab56ee49447280770be58f427de659432dd12ebd143649ba8aaf5a98/commitizen-4.20.1-py3-none-any.whl", hash = "sha256:47412baf5614445e733a1339573977e057c94327a735dd9bb7b1046937ae0ca9", size = 92498, upload-time = "2026-11-24T08:11:36.485Z" },
 ]
 
 [[package]]
@@ -887,34 +887,34 @@ wheels = [
 
 [[package]]
 name = "neo4j"
-version = "6.3.1"
+version = "6.4.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "pytz" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/59/46/7a562799679d0c9bd3f12d28b43591eb953efc975e1241536733c5d8bcd3/neo4j-6.3.1.tar.gz", hash = "sha256:e75530ca0691d69916c56acdb7401df4ee9e1d5084cfcfb3ede796db38667dcd", size = 242885, upload-time = "2026-09-15T08:08:32.67Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/d1/d1/bc40a291c60b06738ce92d5f0259d348eee1f07ba10d569a881c848c8afe/neo4j-6.4.1.tar.gz", hash = "sha256:fac99b7cb9679b93ef97dc23f22a3f0e7c3feb2db223eddfd2521f27005cfeaf", size = 287897, upload-time = "2026-10-15T10:47:26.666Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/08/a5/e33f76f4eb7e72c350e65802151884048325f889ab5d156ce4b6d9bde959/neo4j-6.3.1-py3-none-any.whl", hash = "sha256:a1b702d356f88885c27bdcf7dcd56af76423dbff4e26064e5bf5dbf47af53044", size = 331462, upload-time = "2026-09-15T08:08:31.252Z" },
+    { url = "https://files.pythonhosted.org/packages/07/69/3036bdcacfba561c6ef4b00fe72529e0a1b6241a6b2de82572a0940a276b/neo4j-6.4.1-py3-none-any.whl", hash = "sha256:f56a281c74355522fc2642df8919bec450115431531b8f3f6fe1cc17acb57a27", size = 390684, upload-time = "2026-10-15T10:47:25.236Z" },
 ]
 
 [[package]]
 name = "neo4j-rust-ext"
-version = "6.3.1.0"
+version = "6.4.1.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "neo4j" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/09/61/758bbb248980b67c7dfa397191a14fd65582f6780c4353f8146a48f75e81/neo4j_rust_ext-6.3.1.0.tar.gz", hash = "sha256:cad00f2502b0fe6e9e79168d49b82c85971be7e44c3d1b8d24c782652c310dbe", size = 26477, upload-time = "2026-09-15T15:54:47.719Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/13/d1/7e832869737e910309de07820b20a1483d94df75f60b9dd7bf29e0b3ba9e/neo4j_rust_ext-6.4.1.0.tar.gz", hash = "sha256:7ede5f6ae0bdd4be488f2d6e48cbb15e700b1133275076fe0c58b835eb06fc8e", size = 23751, upload-time = "2026-10-15T16:13:10.358Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/b5/d5/6ccd1ae21e9816b1a130148fc223e4978cd2b14b10fc5764da14f7426472/neo4j_rust_ext-6.3.1.0-cp314-cp314-macosx_10_12_x86_64.whl", hash = "sha256:6f2abd512047dd0339897606edb28d8cef0b94bef308a81912cbd7dbc4bee3df", size = 718418, upload-time = "2026-09-15T15:54:35.18Z" },
-    { url = "https://files.pythonhosted.org/packages/83/04/f6ad352146c8c9cc533aede2aad2fa76c9ea103cf900abc2c272d1e456f3/neo4j_rust_ext-6.3.1.0-cp314-cp314-macosx_11_0_arm64.whl", hash = "sha256:29fe51edf7a8b475933b813dc105fecc142419bdfe19a0abca21da544ceb60a2", size = 717006, upload-time = "2026-09-15T15:54:37.288Z" },
-    { url = "https://files.pythonhosted.org/packages/a1/19/1a0a4787ec6a956302c80f9ff07fb3b4287dddbfb2b3b3071432e2551433/neo4j_rust_ext-6.3.1.0-cp314-cp314-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:e88c09a6a5451858715e71b15754c2a43008eab3da6df5f97ebe0757219aa480", size = 315418, upload-time = "2026-09-15T15:54:38.826Z" },
-    { url = "https://files.pythonhosted.org/packages/32/b1/7861ca49e76f97abbb0d99024211f166d93f01c66ba75a218ca0d671e11e/neo4j_rust_ext-6.3.1.0-cp314-cp314-manylinux_2_17_armv7l.manylinux2014_armv7l.whl", hash = "sha256:5cfc226b936126e8775a2b4cffacbb5304feed9d1473382c7bc3fa7ee269a35b", size = 317596, upload-time = "2026-09-15T15:54:40.176Z" },
-    { url = "https://files.pythonhosted.org/packages/34/d7/b720b4d73238ddb6e2e91dcf63c41a33b0dfb82a578a67aeb238448745ba/neo4j_rust_ext-6.3.1.0-cp314-cp314-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:716a1a24df4bce13e27baf1100efc8e38cfbef20f7db380f51417edd90733577", size = 312279, upload-time = "2026-09-15T15:54:41.519Z" },
-    { url = "https://files.pythonhosted.org/packages/9e/8c/850525676fcf81b6ab5aa45b6dc8b8a4bf437ff530a8e27e672bc02bcc3c/neo4j_rust_ext-6.3.1.0-cp314-cp314-musllinux_1_2_x86_64.whl", hash = "sha256:c4ecd7490b8b4caba1edc97bdb312f71be5c3bfdc9c1f971cdc606eb787b3f07", size = 520643, upload-time = "2026-09-15T15:54:42.701Z" },
-    { url = "https://files.pythonhosted.org/packages/fd/ea/e338338d425f6b32e060e9bda9d0e7c7dde4ccd603aaf5bb2a3055d0cf47/neo4j_rust_ext-6.3.1.0-cp314-cp314-win32.whl", hash = "sha256:7381fb52f06c5bda42e5c75770b6592a5713da0b8cf3fde988c1c0631bf9c86c", size = 749975, upload-time = "2026-09-15T15:54:44.044Z" },
-    { url = "https://files.pythonhosted.org/packages/76/84/96288edbca0632a145c14445cbc8d08ec7637ece8939a6ad3b13e646bfc1/neo4j_rust_ext-6.3.1.0-cp314-cp314-win_amd64.whl", hash = "sha256:cb9dfbfb9d7b18fc52ceb27a9a2b5febae72eadb9e7243766d87b2b851c1728a", size = 686753, upload-time = "2026-09-15T15:54:45.567Z" },
-    { url = "https://files.pythonhosted.org/packages/52/2d/27d42fffcdf3852bf04cca85aa60b3cc3fb1472b4d250e8111c0caade9ce/neo4j_rust_ext-6.3.1.0-cp314-cp314-win_arm64.whl", hash = "sha256:5b570636898f269753c979b9907cfd3cce3cb1409b9aacd52ae680077e479a3b", size = 166058, upload-time = "2026-09-15T15:54:46.682Z" },
+    { url = "https://files.pythonhosted.org/packages/91/8f/3a09d8631d6d1c4ad9ebf2278709ff17089250c4365a8f5a05b1d3802958/neo4j_rust_ext-6.4.1.0-cp314-cp314-macosx_10_12_x86_64.whl", hash = "sha256:83831f9520ac65df86f2ca3602be426b75907c0d9bbfb79a110a74098c984647", size = 717990, upload-time = "2026-10-15T16:12:45.282Z" },
+    { url = "https://files.pythonhosted.org/packages/e3/b9/a56712789addb63840ac90b0f12c19c76e6bf4b7badc02579bf21914baf4/neo4j_rust_ext-6.4.1.0-cp314-cp314-macosx_11_0_arm64.whl", hash = "sha256:566fba138904977de08fe5bce0075d9f96a3735409a74c104b874bb8d165d6af", size = 718809, upload-time = "2026-10-15T16:12:46.995Z" },
+    { url = "https://files.pythonhosted.org/packages/74/e8/eaff9c5e21cb31d66f62f8f0357b50f22c7021cc3e191e1fa40e67a3e42f/neo4j_rust_ext-6.4.1.0-cp314-cp314-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:62bb391c97661dab9927e66055ccdaa1c56f254a8048a1443ec2af6adb167b31", size = 315526, upload-time = "2026-10-15T16:12:48.312Z" },
+    { url = "https://files.pythonhosted.org/packages/dd/33/6c05881f908b4662562fe81cb7d3ef7c8c3f685eefbc506b85ac0db1ab58/neo4j_rust_ext-6.4.1.0-cp314-cp314-manylinux_2_17_armv7l.manylinux2014_armv7l.whl", hash = "sha256:abfe3353a8b9c03c0278ccb330ae525cfd85a650d67e0bd006cf32b9dd9d03db", size = 317930, upload-time = "2026-10-15T16:12:49.621Z" },
+    { url = "https://files.pythonhosted.org/packages/e5/41/cadfa61c350fc99a7aebe74523af5135892e82505db50dbf8c5449a2ea85/neo4j_rust_ext-6.4.1.0-cp314-cp314-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:6fdc81790953bfd7d75bbf082013feaf5294490601091c1012b24776ab4af326", size = 311556, upload-time = "2026-10-15T16:12:50.797Z" },
+    { url = "https://files.pythonhosted.org/packages/48/2a/e5a62145fd7d789c742e9a9433376076311719341e37f31b361e37e4f9b9/neo4j_rust_ext-6.4.1.0-cp314-cp314-musllinux_1_2_x86_64.whl", hash = "sha256:783baae5c6d8c1e495aac29b9ac43987651e6d94f67b42b01aab70b2cf6fec32", size = 520679, upload-time = "2026-10-15T16:12:52.496Z" },
+    { url = "https://files.pythonhosted.org/packages/9a/6e/c2cb1ab8c2a7f6526665e22e65cad2ca57dfd85b49dc00a9749df59eadeb/neo4j_rust_ext-6.4.1.0-cp314-cp314-win32.whl", hash = "sha256:b2afa5b907304fe3ac611c4f0e73c2ab157a86e789ffe828a28bf766a03ce7f7", size = 749920, upload-time = "2026-10-15T16:12:54.261Z" },
+    { url = "https://files.pythonhosted.org/packages/81/54/0e9b4930f0a1aab1f62d18cd310780604221f561106ef5cc5cdcdabc2af4/neo4j_rust_ext-6.4.1.0-cp314-cp314-win_amd64.whl", hash = "sha256:d8432af9e0a4e8039f4518b2521b110a1167554aa424d0d52cc34130819210fd", size = 686584, upload-time = "2026-10-15T16:12:55.695Z" },
+    { url = "https://files.pythonhosted.org/packages/1b/d8/1dd961fa4da478b1fb41e50883fca8916e183866a0837c67445364fb14bd/neo4j_rust_ext-6.4.1.0-cp314-cp314-win_arm64.whl", hash = "sha256:0838986615a2f68b2a4fafe32ee45f178ba287ab11aae20f862d48c36cc418e2", size = 165848, upload-time = "2026-10-15T16:12:56.985Z" },
 ]
 
 [[package]]
