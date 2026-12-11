@@ -11,6 +11,7 @@ import pytest_asyncio
 from common import AsyncPostgreSQLPool
 
 import tableinator.durable_refresh as durable
+import tableinator.extraction_latch as latches
 
 
 pytestmark = pytest.mark.integration
@@ -93,7 +94,7 @@ async def test_startup_reconciles_complete_legacy_latch_without_new_message(dura
                 "INSERT INTO public.loader_extraction_latch (loader, version, signals) VALUES (%s, %s, %s)",
                 (durable.LOADER_DISCRIMINATOR, "20990201", sorted(TYPES)),
             )
-    await durable.reconcile_legacy_latches(durable_pool, TYPES)
+    await durable.reconcile_legacy_latches(durable_pool, TYPES, MagicMock())
     assert await _rows(
         durable_pool,
         "SELECT generation FROM public.loader_extraction_latch WHERE loader = %s AND version = '20990201'",
@@ -141,7 +142,7 @@ async def test_legacy_fallback_key_is_ignored_only_when_already_refreshed(durabl
                 "INSERT INTO public.loader_extraction_latch (loader, version, signals, refreshed_at) VALUES (%s, %s, %s, NOW())",
                 (durable.LOADER_DISCRIMINATOR, fallback, sorted(TYPES)),
             )
-    await durable.reconcile_legacy_latches(durable_pool, TYPES)
+    await durable.reconcile_legacy_latches(durable_pool, TYPES, MagicMock())
     assert (
         await _rows(
             durable_pool,
@@ -158,7 +159,7 @@ async def test_legacy_fallback_key_is_ignored_only_when_already_refreshed(durabl
                 (durable.LOADER_DISCRIMINATOR, fallback),
             )
     with pytest.raises(ValueError, match="YYYYMMDD"):
-        await durable.reconcile_legacy_latches(durable_pool, TYPES)
+        await durable.reconcile_legacy_latches(durable_pool, TYPES, MagicMock())
 
 
 @pytest.mark.asyncio
@@ -328,3 +329,141 @@ async def test_simulated_31_minute_worker_pass_renews_lease_outside_ack_budget(d
         "SELECT state, attempt_count FROM public.loader_derived_refresh_job WHERE loader = %s",
         (durable.LOADER_DISCRIMINATOR,),
     ) == [("completed", 1)]
+
+
+async def _legacy_latch(pool: Any, version: str) -> None:
+    """A row the derived refresh never claimed: no generation, no job, some signals."""
+    async with pool.connection() as conn:
+        await conn.execute(
+            "INSERT INTO public.loader_extraction_latch (loader, version, signals) VALUES (%s, %s, ARRAY['artists'])",
+            (durable.LOADER_DISCRIMINATOR, version),
+        )
+
+
+async def _open_latches(pool: Any) -> list[str]:
+    rows = await _rows(
+        pool,
+        "SELECT version FROM public.loader_extraction_latch WHERE loader = %s AND refreshed_at IS NULL ORDER BY version",
+        (durable.LOADER_DISCRIMINATOR,),
+    )
+    return [str(row[0]) for row in rows]
+
+
+async def _cursor_version(pool: Any) -> str:
+    rows = await _rows(pool, "SELECT version FROM public.loader_derived_refresh_cursor WHERE loader = %s", (durable.LOADER_DISCRIMINATOR,))
+    return str(rows[0][0])
+
+
+@pytest.mark.asyncio
+async def test_a_legacy_latch_the_refresh_never_claimed_is_closed_by_the_next_refresh(durable_pool: Any) -> None:
+    await _complete_signals(durable_pool, "20991002")
+    # Behind the cursor already, so reconciliation never gives it a generation.
+    await _legacy_latch(durable_pool, "20991001")
+    assert (await durable.read_refresh_health(durable_pool))["superseded_count"] == 1
+    logger = MagicMock()
+
+    assert await durable.run_worker_once(durable_pool, logger, "worker")
+
+    assert await _open_latches(durable_pool) == []
+    assert (await durable.read_refresh_health(durable_pool))["superseded_count"] == 0
+    logger.info.assert_any_call("🧹 Closed superseded extraction latches", version="20991002", closed=["20991001"])
+    # A redelivery of the closed extraction cannot claim it or move the cursor back.
+    replay = await durable.record_durable_signal(durable_pool, "20991001", "labels", TYPES)
+    assert replay.superseded and replay.already_refreshed and not replay.scheduled
+    assert await _cursor_version(durable_pool) == "20991002"
+
+
+@pytest.mark.asyncio
+async def test_a_latch_whose_job_a_newer_generation_superseded_is_closed(durable_pool: Any) -> None:
+    await _complete_signals(durable_pool, "20991001")
+    await _complete_signals(durable_pool, "20991002")
+    assert await _open_latches(durable_pool) == ["20991001", "20991002"]
+
+    assert await durable.run_worker_once(durable_pool, MagicMock(), "worker")
+
+    assert await _open_latches(durable_pool) == []
+    assert await _rows(
+        durable_pool,
+        "SELECT version, state FROM public.loader_derived_refresh_job WHERE loader = %s ORDER BY version",
+        (durable.LOADER_DISCRIMINATOR,),
+    ) == [("20991001", "superseded"), ("20991002", "completed")]
+
+
+@pytest.mark.asyncio
+async def test_a_rolled_back_refresh_closes_nothing(durable_pool: Any) -> None:
+    await _complete_signals(durable_pool, "20991001")
+    await _complete_signals(durable_pool, "20991002")
+    claim = await durable.claim_due_job(durable_pool, "crashing-worker")
+    assert claim is not None
+
+    async def close_then_crash(cursor: Any) -> None:
+        assert await durable._before_commit(cursor, claim) == ["20991001"]
+        raise RuntimeError("injected crash before commit")
+
+    with pytest.raises(RuntimeError, match="injected"):
+        await durable.refresh_derived_relations(durable_pool, MagicMock(), claim.version, before_commit=close_then_crash)
+
+    assert await _open_latches(durable_pool) == ["20991001", "20991002"]
+
+
+@pytest.mark.asyncio
+async def test_the_newest_in_progress_latch_is_never_closed(durable_pool: Any) -> None:
+    await _complete_signals(durable_pool, "20991001")
+    assert await durable.run_worker_once(durable_pool, MagicMock(), "worker")
+    # The next extraction is still collecting signals.
+    await durable.record_durable_signal(durable_pool, "20991002", "artists", TYPES)
+
+    assert await durable.reconcile_legacy_latches(durable_pool, TYPES, MagicMock()) == []
+    # A straggler for the refreshed dump does not reach it either.
+    await durable.record_durable_signal(durable_pool, "20991001", "releases", TYPES)
+
+    assert await _open_latches(durable_pool) == ["20991002"]
+
+
+@pytest.mark.asyncio
+async def test_startup_closes_latches_behind_the_refreshed_cursor_extraction(durable_pool: Any) -> None:
+    await _complete_signals(durable_pool, "20991003")
+    assert await durable.run_worker_once(durable_pool, MagicMock(), "worker")
+    # Left open by an earlier release, and created after the extraction that supersedes it.
+    await _legacy_latch(durable_pool, "20991001")
+    assert (await durable.read_refresh_health(durable_pool))["superseded_count"] == 1
+
+    assert await durable.reconcile_legacy_latches(durable_pool, TYPES, MagicMock()) == ["20991001"]
+
+    assert await _open_latches(durable_pool) == []
+    assert (await durable.read_refresh_health(durable_pool))["superseded_count"] == 0
+    assert await durable.reconcile_legacy_latches(durable_pool, TYPES, MagicMock()) == []
+
+
+@pytest.mark.asyncio
+async def test_startup_closes_nothing_while_the_cursor_extraction_is_unrefreshed(durable_pool: Any) -> None:
+    assert await durable.reconcile_legacy_latches(durable_pool, TYPES, MagicMock()) == []
+    await _complete_signals(durable_pool, "20991002")
+    await _legacy_latch(durable_pool, "20991001")
+
+    assert await durable.reconcile_legacy_latches(durable_pool, TYPES, MagicMock()) == []
+
+    assert await _open_latches(durable_pool) == ["20991001", "20991002"]
+
+
+@pytest.mark.asyncio
+async def test_a_straggler_after_the_refresh_does_not_stay_open(durable_pool: Any) -> None:
+    await _complete_signals(durable_pool, "20991002")
+    assert await durable.run_worker_once(durable_pool, MagicMock(), "worker")
+
+    straggler = await durable.record_durable_signal(durable_pool, "20991001", "artists", TYPES)
+
+    assert straggler.superseded and straggler.closed == ("20991001",)
+    assert await _open_latches(durable_pool) == []
+
+
+@pytest.mark.asyncio
+async def test_the_inline_refresh_closes_older_latches_only(durable_pool: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(latches, "LOADER_DISCRIMINATOR", durable.LOADER_DISCRIMINATOR)
+    for version in ("20991001", "20991002", "20991003"):
+        await _legacy_latch(durable_pool, version)
+    relation = latches.LatchRelation(*latches.LATCH_RELATION)
+
+    await durable.refresh_derived_relations(durable_pool, MagicMock(), "20991002", relation)
+
+    assert await _open_latches(durable_pool) == ["20991003"]

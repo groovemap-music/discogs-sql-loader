@@ -690,7 +690,7 @@ async def attempt_durable_recovery() -> bool:
             durable_refresh_health.update({"status": "degraded", "consumer_pause": True, "last_sanitized_failure": "schema_unavailable"})
             return False
         try:
-            await reconcile_legacy_latches(connection_pool, DATA_TYPES)
+            await reconcile_legacy_latches(connection_pool, DATA_TYPES, logger)
             for data_type, version in sorted(durable_refresh_recovery_signals):
                 admission = write_admission
                 if admission is None:
@@ -1634,6 +1634,7 @@ async def _process_data_message(message: AbstractIncomingMessage, data_type: str
                             scheduled=durable.scheduled,
                             superseded=durable.superseded,
                             received=sorted(durable.signals),
+                            closed=list(durable.closed),
                         )
                     except Exception as refresh_exc:
                         logger.error(
@@ -2123,7 +2124,7 @@ async def main() -> None:
             durable_refresh_ready = await probe_durable_schema(connection_pool, logger)
             if durable_refresh_ready:
                 try:
-                    await reconcile_legacy_latches(connection_pool, DATA_TYPES)
+                    await reconcile_legacy_latches(connection_pool, DATA_TYPES, logger)
                     durable_refresh_health.clear()
                     durable_refresh_health.update(await read_refresh_health(connection_pool))
                 except Exception as exc:

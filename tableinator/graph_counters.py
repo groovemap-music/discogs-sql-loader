@@ -536,6 +536,7 @@ async def refresh_derived_relations(
         The row count written per counter relation.
     """
     started = time.perf_counter()
+    closed: list[str] = []
 
     async with connection_pool.connection() as conn:
         # The pool hands out an AUTOCOMMIT connection, so without this every TRUNCATE below
@@ -557,8 +558,10 @@ async def refresh_derived_relations(
             if before_commit is not None:
                 await before_commit(cursor)
             if latch is not None:
-                await mark_extraction_refreshed(cursor, latch, version)
+                closed = await mark_extraction_refreshed(cursor, latch, version)
 
+    if closed:
+        logger.info("🧹 Closed superseded extraction latches", version=version, closed=closed)
     logger.info(
         "✅ Refreshed the derived graph relations",
         version=version,

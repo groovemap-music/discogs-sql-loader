@@ -64,6 +64,15 @@ to this loader. `graph.refresh_artist_member_of()` runs after the existing count
 `graph.refresh_vertex_degree()` runs because it sums that union. Only after both succeed does
 the same transaction stamp `refreshed_at`; a failure therefore leaves the durable latch
 eligible for redelivery and restores every relation to its pre-pass state.
+
+**A refreshed extraction closes the ones it supersedes.** An older latch that was never
+claimed, whose job a newer generation superseded, or that a late straggler created, has no
+refresh of its own coming and would read as an extraction stuck open forever.
+`close_superseded_latches` stamps those on the refresh's transaction: the committed rebuild
+reflects a newer dump than any of them, so `refreshed_at` is true of each. Only a strictly
+lower `YYYYMMDD` version is closed, never the newest extraction, and only once the newer
+one is itself stamped. Creation time is deliberately not compared: a straggler's row is
+created after the extraction that supersedes it.
 """
 
 from __future__ import annotations
@@ -79,6 +88,7 @@ __all__ = [
     "LOADER_DISCRIMINATOR",
     "ExtractionLatch",
     "LatchRelation",
+    "close_superseded_latches",
     "consecutive_purge_vetoes",
     "extraction_latch_key",
     "mark_extraction_refreshed",
@@ -135,6 +145,18 @@ JOIN pg_attribute AS attribute ON attribute.attrelid = constraint_.conrelid AND 
 WHERE namespace.nspname = %s AND relation.relname = %s AND constraint_.contype IN ('p', 'u')
 GROUP BY constraint_.oid
 """
+
+# The open latches VERSION's completed refresh supersedes. `YYYYMMDD` versions alone order the
+# source dumps, so a key from the historical `started_at` fallback is neither closed nor used
+# to close. Nothing matches while VERSION itself is unstamped.
+_CLOSE_SUPERSEDED: Final = (
+    "UPDATE public.loader_extraction_latch AS older SET refreshed_at = NOW(), updated_at = NOW() "
+    "FROM public.loader_extraction_latch AS refreshed "
+    "WHERE refreshed.loader = %(loader)s AND refreshed.version = %(version)s AND refreshed.refreshed_at IS NOT NULL "
+    "AND older.loader = refreshed.loader AND older.refreshed_at IS NULL AND older.version < refreshed.version "
+    "AND older.version ~ '^[0-9]{8}$' AND refreshed.version ~ '^[0-9]{8}$' "
+    "RETURNING older.version"
+)
 
 
 @dataclass(frozen=True)
@@ -476,10 +498,25 @@ async def record_extraction_signal(connection_pool: Any, latch: LatchRelation, v
     )
 
 
-async def mark_extraction_refreshed(cursor: Any, latch: LatchRelation, version: str) -> None:
-    """Stamp VERSION as refreshed, on the caller's transaction.
+async def close_superseded_latches(cursor: Any, version: str, loader: str = LOADER_DISCRIMINATOR) -> list[str]:
+    """Stamp every older open latch that VERSION's refresh supersedes, on the caller's transaction.
+
+    Returns:
+        The versions closed, oldest first.
+    """
+    await cursor.execute(_CLOSE_SUPERSEDED, {"loader": loader, "version": version})
+    return sorted(str(row[0]) for row in await cursor.fetchall())
+
+
+async def mark_extraction_refreshed(cursor: Any, latch: LatchRelation, version: str) -> list[str]:
+    """Stamp VERSION as refreshed, and the older latches it supersedes, on the caller's transaction.
 
     On the pass's own transaction rather than after it, so a pass that rolls back leaves the
     extraction unstamped and the next delivery of any of its four signals runs it again.
+
+    Returns:
+        The superseded versions closed, oldest first.
     """
-    await cursor.execute(latch.stamp_statement(), latch.parameters(version))
+    parameters = latch.parameters(version)
+    await cursor.execute(latch.stamp_statement(), parameters)
+    return await close_superseded_latches(cursor, version, parameters[LOADER_COLUMN])
