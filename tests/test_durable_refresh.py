@@ -1,12 +1,15 @@
 """Offline safety checks for the durable acknowledgement boundary."""
 
 import json
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from aio_pika.abc import AbstractIncomingMessage
 
+import tableinator.durable_refresh as durable
+import tableinator.extraction_latch as latches
 import tableinator.tableinator as service
 from tableinator.durable_refresh import DurableSignal, ordered_version, probe_durable_schema
 from tableinator.tableinator import on_data_message
@@ -286,3 +289,119 @@ async def test_partial_resubscription_cancel_failure_requires_broker_reset() -> 
         await on_data_message(replay, "artists")
         replay.ack.assert_awaited_once()
     assert recorded.await_count == 3  # First probe, recovery probe, broker replay.
+
+
+class _ScriptedCursor:
+    """Answer each statement with the next scripted rows, recording what ran."""
+
+    rowcount = 1
+
+    def __init__(self, answers: list[list[Any]]) -> None:
+        self.answers = answers
+        self.executed: list[tuple[str, Any]] = []
+        self.rows: list[Any] = []
+
+    async def __aenter__(self) -> _ScriptedCursor:
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        return None
+
+    async def execute(self, sql: str, params: Any = None) -> None:
+        self.executed.append((sql, params))
+        self.rows = self.answers.pop(0) if self.answers else []
+
+    async def fetchone(self) -> Any:
+        return self.rows[0] if self.rows else None
+
+    async def fetchall(self) -> list[Any]:
+        return self.rows
+
+
+def _scripted_pool(cursor: _ScriptedCursor) -> MagicMock:
+    conn = MagicMock()
+    conn.set_autocommit = AsyncMock()
+    conn.cursor = lambda: cursor
+    conn.transaction = MagicMock(return_value=AsyncMock())
+    conn.__aenter__ = AsyncMock(return_value=conn)
+    conn.__aexit__ = AsyncMock(return_value=None)
+    pool = MagicMock()
+    pool.connection = lambda: conn
+    return pool
+
+
+def _close_call(version: str) -> tuple[str, dict[str, str]]:
+    return latches._CLOSE_SUPERSEDED, {"loader": "discogs", "version": version}
+
+
+def test_the_close_only_reaches_older_open_latches_of_a_stamped_extraction() -> None:
+    statement = latches._CLOSE_SUPERSEDED
+    assert "older.loader = refreshed.loader" in statement
+    assert "refreshed.refreshed_at IS NOT NULL" in statement
+    assert "older.refreshed_at IS NULL" in statement
+    assert "older.version < refreshed.version" in statement
+    assert "older.version ~ '^[0-9]{8}$' AND refreshed.version ~ '^[0-9]{8}$'" in statement
+
+
+@pytest.mark.asyncio
+async def test_the_commit_fence_closes_superseded_latches_after_completing_its_job() -> None:
+    job = durable.ClaimedJob("20261201", 2, MagicMock(), 1, 1)
+    lease = ("leased", job.token, 1, datetime.now(UTC) + timedelta(minutes=1))
+    cursor = _ScriptedCursor([[(2, "20261201")], [lease], [], [], [("20261101",), ("20261001",)]])
+
+    assert await durable._before_commit(cursor, job) == ["20261001", "20261101"]
+
+    assert cursor.executed[-1] == _close_call("20261201")
+    assert cursor.executed[-2][0].startswith("UPDATE public.loader_derived_refresh_job SET state = 'completed'")
+
+
+@pytest.mark.asyncio
+async def test_the_worker_logs_what_its_committed_refresh_closed() -> None:
+    job = durable.ClaimedJob("20261201", 2, MagicMock(), 1, 1)
+    logger = MagicMock()
+
+    async def passes(*_args: Any, before_commit: Any, **_kwargs: Any) -> dict[str, int]:
+        await before_commit(MagicMock())
+        return {}
+
+    with (
+        patch.object(durable, "claim_due_job", new=AsyncMock(return_value=job)),
+        patch.object(durable, "_before_commit", new=AsyncMock(return_value=["20261101"])),
+        patch.object(durable, "refresh_derived_relations", new=passes),
+    ):
+        assert await durable.run_worker_once(MagicMock(), logger, "worker")
+
+    logger.info.assert_called_once_with("🧹 Closed superseded extraction latches", version="20261201", closed=["20261101"])
+
+
+@pytest.mark.asyncio
+async def test_startup_closes_behind_the_cursor_extraction() -> None:
+    # Cursor insert, cursor lock, no legacy rows, then the close.
+    cursor = _ScriptedCursor([[], [(2, "20261201")], [], [("20261101",)]])
+    logger = MagicMock()
+
+    assert await durable.reconcile_legacy_latches(_scripted_pool(cursor), {"artists"}, logger) == ["20261101"]
+
+    assert cursor.executed[-1] == _close_call("20261201")
+    logger.info.assert_called_once_with("🧹 Closed superseded extraction latches", version="20261201", closed=["20261101"])
+
+
+@pytest.mark.asyncio
+async def test_startup_closes_nothing_without_a_cursor_extraction() -> None:
+    cursor = _ScriptedCursor([[], [(0, None)], []])
+    logger = MagicMock()
+
+    assert await durable.reconcile_legacy_latches(_scripted_pool(cursor), {"artists"}, logger) == []
+
+    assert latches._CLOSE_SUPERSEDED not in [statement for statement, _ in cursor.executed]
+    logger.info.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_straggler_signal_closes_behind_the_current_extraction() -> None:
+    cursor = _ScriptedCursor([[], [(2, "20261201")], [], [(["artists"], None, None)], [("20261101",)]])
+
+    result = await durable.record_durable_signal(_scripted_pool(cursor), "20261101", "artists", {"artists"})
+
+    assert result.superseded and result.closed == ("20261101",)
+    assert cursor.executed[-1] == _close_call("20261201")

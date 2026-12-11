@@ -515,7 +515,7 @@ async def test_a_path_refresh_failure_rolls_back_without_a_stamp_and_the_retry_r
     assert pool.connection_double.commits == 1
     assert len(cursor.indexes_of("SELECT * FROM graph.refresh_artist_member_of()")) == 2
     assert len(cursor.indexes_of("SELECT * FROM graph.refresh_vertex_degree()")) == 2
-    assert len(cursor.indexes_of("SET refreshed_at = NOW()")) == 1
+    assert len(cursor.indexes_of('SET refreshed_at = NOW(), updated_at = NOW() WHERE "version"')) == 1
 
 
 @pytest.mark.asyncio

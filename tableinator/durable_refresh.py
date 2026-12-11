@@ -4,6 +4,12 @@ The database-schema pin owns every object used here. A terminal delivery is safe
 acknowledge only after its signal and (when complete) job commit together. A process
 restart therefore loses no refresh obligation. The scanner and worker deliberately do
 not depend on a notification from the delivery handler.
+
+The current extraction's refresh also closes the older latches it supersedes (see
+``extraction_latch``), in its commit transaction. Startup reconciliation does the same
+behind the cursor's extraction once that one is stamped, and so does a straggler signal
+that arrives after it. That is not a superseded generation stamping ``refreshed_at``,
+which the persistence contract forbids: the writer is always the current generation.
 """
 
 from __future__ import annotations
@@ -18,7 +24,7 @@ from typing import TYPE_CHECKING, Any, Final
 from uuid import UUID, uuid4
 
 from tableinator import telemetry
-from tableinator.extraction_latch import LOADER_DISCRIMINATOR
+from tableinator.extraction_latch import LOADER_DISCRIMINATOR, close_superseded_latches
 from tableinator.graph_counters import refresh_derived_relations
 
 
@@ -55,6 +61,7 @@ class DurableSignal:
     scheduled: bool
     superseded: bool
     already_refreshed: bool
+    closed: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -242,12 +249,27 @@ async def _reconcile_legacy(cursor: Any, required_types: Collection[str]) -> tup
     return generation, current
 
 
-async def reconcile_legacy_latches(connection_pool: Any, required_types: Collection[str]) -> None:
-    """Startup recovery also runs without any incoming RabbitMQ message."""
+def _log_closed(logger: Any, version: str | None, closed: Collection[str]) -> None:
+    if closed:
+        logger.info("🧹 Closed superseded extraction latches", version=version, closed=list(closed))
+
+
+async def reconcile_legacy_latches(connection_pool: Any, required_types: Collection[str], logger: Any) -> list[str]:
+    """Startup recovery also runs without any incoming RabbitMQ message.
+
+    It also closes the latches behind the cursor's extraction once that one is refreshed, so
+    rows an earlier release left open close on deploy rather than at the next dump.
+
+    Returns:
+        The superseded versions closed, oldest first.
+    """
     async with connection_pool.connection() as conn:
         await conn.set_autocommit(False)
         async with conn.transaction(), conn.cursor() as cursor:
-            await _reconcile_legacy(cursor, required_types)
+            _, current = await _reconcile_legacy(cursor, required_types)
+            closed = [] if current is None else await close_superseded_latches(cursor, current, LOADER_DISCRIMINATOR)
+    _log_closed(logger, current, closed)
+    return closed
 
 
 async def record_durable_signal(connection_pool: Any, version_value: Any, data_type: str, required_types: Collection[str]) -> DurableSignal:
@@ -286,7 +308,11 @@ async def record_durable_signal(connection_pool: Any, version_value: Any, data_t
                     raise DurableSchemaUnavailable("latch generation disagrees with the cursor")
                 await _upsert_job(cursor, version, generation)
                 scheduled = True  # Existing pending/leased/retry job is also durable.
-    return DurableSignal(version, row_generation, signals, scheduled, superseded, already_refreshed)
+            closed: list[str] = []
+            if superseded and current is not None:
+                # A straggler after the current refresh has no later pass to close it.
+                closed = await close_superseded_latches(cursor, current, LOADER_DISCRIMINATOR)
+    return DurableSignal(version, row_generation, signals, scheduled, superseded, already_refreshed, tuple(closed))
 
 
 async def claim_due_job(connection_pool: Any, owner: str, logger: Any | None = None) -> ClaimedJob | None:
@@ -380,7 +406,7 @@ async def _before_refresh(cursor: Any, job: ClaimedJob) -> None:
         raise SupersededJob(f"job {job.version} lost generation or lease before refresh")
 
 
-async def _before_commit(cursor: Any, job: ClaimedJob) -> None:
+async def _before_commit(cursor: Any, job: ClaimedJob) -> list[str]:
     # Lock in the same cursor→job order used by the producer. A producer can
     # advance generation during the long pass, but not between this comparison
     # and the commit. A stolen/expired lease also cannot publish.
@@ -406,6 +432,7 @@ async def _before_commit(cursor: Any, job: ClaimedJob) -> None:
     )
     if cursor.rowcount != 1:
         raise SupersededJob(f"job {job.version} lost its claim at completion")
+    return await close_superseded_latches(cursor, job.version, LOADER_DISCRIMINATOR)
 
 
 async def _heartbeat(connection_pool: Any, job: ClaimedJob, lost: asyncio.Event) -> None:
@@ -479,10 +506,12 @@ async def run_worker_once(connection_pool: Any, logger: Any, owner: str) -> bool
             raise SupersededJob("lease heartbeat stopped")
         await _before_refresh(cursor, job)
 
+    closed: list[str] = []
+
     async def finish(cursor: Any) -> None:
         if lost.is_set():
             raise SupersededJob("lease heartbeat stopped")
-        await _before_commit(cursor, job)
+        closed.extend(await _before_commit(cursor, job))
 
     try:
         await refresh_derived_relations(connection_pool, logger, job.version, before_refresh=start, before_commit=finish)
@@ -497,6 +526,7 @@ async def run_worker_once(connection_pool: Any, logger: Any, owner: str) -> bool
         telemetry.record_derived_refresh_transition("retry", time.perf_counter() - started)
         logger.error("❌ Durable derived refresh failed; retry scheduled", version=job.version, error_type=type(exc).__name__)
     else:
+        _log_closed(logger, job.version, closed)
         telemetry.record_derived_refresh_transition("completed", time.perf_counter() - started)
     finally:
         heartbeat.cancel()

@@ -311,6 +311,12 @@ How the worker behaves:
   committing, so a stale refresh never overwrites newer data.
 - Acknowledging a terminal signal means the refresh job is durable in the database. It does
   not mean the refresh has finished.
+- A committed refresh also stamps `refreshed_at` on every older open latch of this loader, so a
+  superseded or never-claimed extraction does not read as stuck open. Startup does the same
+  behind the newest extraction if that one is already refreshed, and so does a late signal for
+  an older dump. The newest extraction is never closed this way. Each close logs
+  `Closed superseded extraction latches`, except a late signal's, which reports `closed` on its
+  commit log line. In `DERIVED_REFRESH_MODE=inline` only the refresh itself closes them.
 
 ## Validation
 
