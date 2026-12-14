@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from common import WriteAdmission
-from orjson import dumps
+from meteorjson import dumps
 from psycopg.errors import OperationalError
 from psycopg.types.json import Jsonb
 
