@@ -72,6 +72,7 @@ class Record:
     data_id: str
     data: dict[str, Any]
     sha256: str = field(default="")
+    dump_version: str | None = None
 
     def __post_init__(self) -> None:
         if not self.sha256:

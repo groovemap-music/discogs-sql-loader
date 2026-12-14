@@ -42,7 +42,7 @@ async def test_entity_queues_share_admission_and_cancel_safely(monkeypatch) -> N
     monkeypatch.setattr(service, "normalize_record", lambda _, data: data)
     monkeypatch.setattr(service, "connection_pool", MagicMock())
 
-    async def persist(*_args):
+    async def persist(*_args, **_kwargs):
         async with acquire():
             return "processed"
 

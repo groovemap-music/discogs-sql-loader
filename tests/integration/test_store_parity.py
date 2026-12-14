@@ -461,6 +461,7 @@ class BatchRecord:
     data_id: str
     data: dict[str, Any]
     sha256: str
+    dump_version: str | None = None
 
 
 @dataclass(frozen=True)

@@ -237,7 +237,7 @@ class TestOnDataMessage:
         release = asyncio.Event()
 
         class BlockingPersistence:
-            async def persist_record(self, _data_type: str, _data_id: str, _data: dict[str, Any]) -> str:
+            async def persist_record(self, _data_type: str, _data_id: str, _data: dict[str, Any], **_kwargs: Any) -> str:
                 nonlocal active, peak
                 active += 1
                 peak = max(peak, active)
@@ -283,7 +283,7 @@ class TestOnDataMessage:
         block_first = asyncio.Event()
 
         class Persistence:
-            async def persist_record(self, _data_type: str, data_id: str, _data: dict[str, Any]) -> str:
+            async def persist_record(self, _data_type: str, data_id: str, _data: dict[str, Any], **_kwargs: Any) -> str:
                 nonlocal active
                 active += 1
                 try:

@@ -184,6 +184,7 @@ class Record:
         self.data_id = data_id
         self.sha256 = sha256
         self.data = {"id": data_id, "sha256": sha256, "name": data_id}
+        self.dump_version: str | None = None
 
 
 async def _batch(mode: SeenMode, mock_async_pool: Any, connection: Any, existing: Sequence[tuple[Any, ...]], records: Sequence[Record]) -> list[str]:
