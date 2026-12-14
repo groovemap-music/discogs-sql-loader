@@ -9,7 +9,7 @@ from pathlib import Path
 ROOT = Path(__file__).parent.parent
 AUTOMATION_CI_REVISION = "233a6a1d2c29f8c8fe6a7c36b19dc385936a044c"
 AUTOMATION_RELEASE_REVISION = "233a6a1d2c29f8c8fe6a7c36b19dc385936a044c"
-PYTHON_LIBRARIES_REVISION = "c440b6f8c23850ab20eb2851d4603cb63a58ce91"
+PYTHON_LIBRARIES_REVISION = "a81314453ac6d72870d415567d0fac330e5a9278"
 
 # Shared capabilities from automation docs/justfile-contract.md, the set the provider validator
 # accepts without a declaration.

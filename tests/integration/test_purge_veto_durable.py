@@ -19,7 +19,7 @@ import pytest
 import pytest_asyncio
 import structlog
 from common import AsyncPostgreSQLPool, WriteAdmission
-from orjson import dumps
+from meteorjson import dumps
 
 import tableinator.tableinator as service
 from tableinator.batch_processor import BatchConfig, PostgreSQLBatchProcessor

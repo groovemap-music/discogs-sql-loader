@@ -15,7 +15,7 @@ import aio_pika
 import psycopg
 import pytest
 from common import AsyncPostgreSQLPool, WriteAdmission
-from orjson import dumps
+from meteorjson import dumps
 from psycopg import sql
 
 import tableinator.durable_refresh as durable
