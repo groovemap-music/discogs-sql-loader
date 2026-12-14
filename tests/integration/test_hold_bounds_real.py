@@ -29,7 +29,7 @@ import pytest_asyncio
 import structlog
 from common import AsyncPostgreSQLPool, WriteAdmission
 from common import batch as engine
-from orjson import dumps
+from meteorjson import dumps
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 import tableinator.tableinator as service

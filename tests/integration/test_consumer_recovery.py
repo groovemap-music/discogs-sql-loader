@@ -23,7 +23,7 @@ import pytest
 import pytest_asyncio
 from aio_pika.robust_connection import RobustConnection
 from common import AsyncResilientRabbitMQ
-from orjson import dumps, loads
+from meteorjson import dumps, loads
 
 import tableinator.tableinator as service
 
