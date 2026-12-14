@@ -8,8 +8,8 @@
     "delivery-admission"
   ],
   "package": "groovemap-runtime",
-  "source_commit": "c440b6f8c23850ab20eb2851d4603cb63a58ce91",
+  "source_commit": "a81314453ac6d72870d415567d0fac330e5a9278",
   "source_repository": "https://github.com/groovemap-music/python-libraries",
-  "source_tree": "46a39c2f4ff44def3a13b5a279ef36919a8e0f37",
+  "source_tree": "ef8badb3f9a8367bfc445b62e78483d975545f2d",
   "version": "0.1.0"
 }

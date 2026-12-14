@@ -22,7 +22,7 @@ license-files = ["LICENSE"]
 dependencies = [
     "aio-pika>=10.1.1",
     "groovemap-runtime[otel,postgres,rabbitmq]==0.1.0",
-    "meteorjson[orjson]>=3.13.0,<4",
+    "meteorjson>=3.13.0,<4",
     "psycopg[binary]>=3.3.5",
     "structlog>=26.1.0",
 ]
@@ -58,20 +58,17 @@ packages = ["tableinator"]
 
 [tool.uv]
 exclude-newer = "7 days"
-# Security bridge for contract-pinned runtimes that still import orjson.
-# The maintained codec keeps its API; never install the vulnerable upstream wheel.
-exclude-dependencies = ["orjson"]
 # Admit only the vetted security-fix release; retain the default cooldown otherwise.
-exclude-newer-package = { meteorjson = "2026-12-10T00:00:00Z", meteorjson-orjson = "2026-12-10T00:00:00Z" }
+exclude-newer-package = { meteorjson = "2026-12-10T00:00:00Z" }
 # The schema producer's historical runtime URL is immutable; resolve its dev dependency
 # against this loader's active tested runtime rather than locking two revisions.
 # An override also replaces this project's own requirement, so it lists exactly the extras the
 # loader runs with: anything more would enter the `--no-dev` locked set the image installs. The
 # schema producer's `neo4j` extra is therefore declared as a dev dependency above.
-override-dependencies = ["groovemap-runtime[otel,postgres,rabbitmq] @ git+https://github.com/groovemap-music/python-libraries.git@c440b6f8c23850ab20eb2851d4603cb63a58ce91"]
+override-dependencies = ["groovemap-runtime[otel,postgres,rabbitmq] @ git+https://github.com/groovemap-music/python-libraries.git@a81314453ac6d72870d415567d0fac330e5a9278"]
 
 [tool.uv.sources]
-groovemap-runtime = { git = "https://github.com/groovemap-music/python-libraries.git", rev = "c440b6f8c23850ab20eb2851d4603cb63a58ce91" }
+groovemap-runtime = { git = "https://github.com/groovemap-music/python-libraries.git", rev = "a81314453ac6d72870d415567d0fac330e5a9278" }
 groovemap-database-schema = { git = "https://github.com/groovemap-music/database-schema.git", rev = "a225c3db6556adf3141ce115b5afb96068d2c44e" }
 
 [tool.ruff]
