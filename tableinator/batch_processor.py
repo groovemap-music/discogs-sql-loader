@@ -27,6 +27,7 @@ from common.postgres_resilient import PostgreSQLFailureClassifier
 from tableinator import telemetry
 from tableinator.batch_writer import BatchWriteResult, PostgreSQLBatchWriter
 from tableinator.media import media_for_release
+from tableinator.record_version import SUPERSEDED, take_dump_version
 from tableinator.seen_list import SeenMode
 
 
@@ -133,6 +134,8 @@ class PendingMessage:
     sha256: str
     ack_callback: Callable[[], Awaitable[None] | None]
     nack_callback: Callable[[], Awaitable[None] | None]
+    # The producer's `dump_version`, taken out of `data`; the ordering guard keys on it.
+    dump_version: str | None = None
     received_at: float = field(default_factory=time.time)
     telemetry_started_at: float = field(default_factory=time.perf_counter)
     span_context: Any = None
@@ -412,7 +415,10 @@ class PostgreSQLBatchSink:
     def _outcome(message: PendingMessage, result: BatchWriteResult) -> str:
         # Preserve the established telemetry precedence. Native-identity backfills
         # remain an independently reported result set, but because they are a subset
-        # of hash-unchanged rows their delivery outcome is still ``skipped``.
+        # of hash-unchanged rows their delivery outcome is still ``skipped``. A record older
+        # than the stored row wrote nothing, which is its own outcome.
+        if message.data_id in result.superseded_ids:
+            return SUPERSEDED
         if message.data_id in result.media_backfilled_ids:
             return "media_backfilled"
         if message.data_id in result.unchanged_ids:
@@ -429,10 +435,12 @@ class PostgreSQLBatchProcessor:
         config: BatchConfig | None = None,
         admission: WriteAdmission | None = None,
         seen_mode: SeenMode = SeenMode.TOUCH,
+        version_guard: bool = False,
     ) -> None:
         self.connection_pool = connection_pool
         self.admission = admission
         self.seen_mode = seen_mode
+        self.version_guard = version_guard
         self.config = config or BatchConfig()
         env_batch_size = os.environ.get("POSTGRES_BATCH_SIZE")
         if env_batch_size:
@@ -504,6 +512,8 @@ class PostgreSQLBatchProcessor:
         if not data_id:
             logger.error("❌ Message missing 'id' field", data_type=data_type)
             return await reject("missing_id")
+        # An envelope field, never stored in `data` (tableinator.record_version).
+        dump_version = take_dump_version(data)
         try:
             normalized_data = normalize_record(data_type, data)
         except Exception as error:
@@ -515,6 +525,7 @@ class PostgreSQLBatchProcessor:
             data_id=data_id,
             data=normalized_data,
             sha256=data.get("sha256", ""),
+            dump_version=dump_version,
             ack_callback=ack_callback,
             nack_callback=nack_callback,
             telemetry_started_at=started,
@@ -540,7 +551,7 @@ class PostgreSQLBatchProcessor:
         return True
 
     async def _process_batch(self, data_type: str, messages: list[PendingMessage]) -> BatchWriteResult:
-        writer = PostgreSQLBatchWriter(self.connection_pool, logger, media_for_release, self.admission, self.seen_mode)
+        writer = PostgreSQLBatchWriter(self.connection_pool, logger, media_for_release, self.admission, self.seen_mode, self.version_guard)
         return await writer.process_batch(data_type, messages)
 
     async def flush_queue(self, data_type: str) -> bool:

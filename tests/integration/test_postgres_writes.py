@@ -53,6 +53,7 @@ class BatchRecord:
     data_id: str
     data: dict[str, Any]
     sha256: str
+    dump_version: str | None = None
 
 
 @pytest.mark.asyncio
@@ -110,8 +111,8 @@ async def test_batch_writer_updates_conflicts_and_round_trips_jsonb(
     first = BatchRecord("99", {"id": "99", "name": "First"}, "batch-hash-1")
     changed = BatchRecord("99", {"id": "99", "name": "Changed", "tags": ["a", "b"]}, "batch-hash-2")
 
-    assert await writer.process_batch("artists", [first]) == (set(), set(), set())
-    assert await writer.process_batch("artists", [changed]) == (set(), set(), set())
+    assert await writer.process_batch("artists", [first]) == (set(), set(), set(), frozenset())
+    assert await writer.process_batch("artists", [changed]) == (set(), set(), set(), frozenset())
     await postgres_connection.commit()
     row = await (await postgres_connection.execute("SELECT hash, data, gm_item_id FROM artists WHERE data_id = '99'")).fetchone()
 
@@ -145,7 +146,7 @@ async def test_batch_writer_backfills_a_row_written_before_minting_existed(
     result = await writer.process_batch("artists", [BatchRecord("77", legacy, "legacy-hash")])
     await postgres_connection.commit()
 
-    assert result == ({"77"}, set(), {"77"})
+    assert result == ({"77"}, set(), {"77"}, frozenset())
     row = await (await postgres_connection.execute("SELECT hash, data, gm_item_id FROM artists WHERE data_id = '77'")).fetchone()
     assert row is not None
     assert (row[0], row[1]) == ("legacy-hash", legacy)

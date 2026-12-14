@@ -62,6 +62,7 @@ class Record:
     data_id: str
     data: dict[str, Any]
     sha256: str
+    dump_version: str | None = None
 
 
 def _ids(first: int, last: int) -> list[str]:

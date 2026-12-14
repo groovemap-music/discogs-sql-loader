@@ -79,6 +79,7 @@ from tableinator.queue_names import (
     dead_letter_queue_name as catalog_dead_letter_queue_name,
 )
 from tableinator.record_persistence import PostgreSQLRecordPersistence
+from tableinator.record_version import probe_dump_version_columns, take_dump_version
 from tableinator.seen_list import (
     DEFAULT_KEEPER_INTERVAL_S,
     DEFAULT_MIN_FRACTION,
@@ -162,6 +163,10 @@ PURGE_MAX_DELETE_FRACTION = float(
 # list). `main` resolves SEEN_LIST_MODE against the startup probe; until then, and in unit tests,
 # the loader touches. See tableinator.seen_list and docs/database-schema.md.
 seen_mode: SeenMode = SeenMode.TOUCH
+# gm-discogs-sql-loader-xiyf: the ordering guard. On once `probe_dump_version_columns` finds
+# `dump_version` on every entity table; until then, and in unit tests, a record older than the
+# stored row still replaces it. See tableinator.record_version.
+version_guard: bool = False
 seen_min_fraction: float = DEFAULT_MIN_FRACTION
 # How often the keeper re-opens a list whose registry row a PostgreSQL reset took with it.
 seen_keeper_interval: float = DEFAULT_KEEPER_INTERVAL_S
@@ -1373,6 +1378,7 @@ def record_persistence() -> PostgreSQLRecordPersistence:
         media_for_release,
         seen_mode,
         seen_min_fraction,
+        version_guard=version_guard,
     )
 
 
@@ -1794,6 +1800,8 @@ async def _process_data_message(message: AbstractIncomingMessage, data_type: str
 
         # Non-batch mode: process individual messages
         data_id: str = data["id"]
+        # An envelope field, never stored in `data` (tableinator.record_version).
+        dump_version = take_dump_version(data)
 
         # Apply consumer-side normalization (year parsing from date strings)
         data = normalize_record(data_type, data)
@@ -1837,7 +1845,7 @@ async def _process_data_message(message: AbstractIncomingMessage, data_type: str
         if admission is None:
             raise DatabaseUnavailableError("Write admission not initialized")
         async with admission.slot():
-            terminal_outcome = await persistence.persist_record(data_type, data_id, data)
+            terminal_outcome = await persistence.persist_record(data_type, data_id, data, dump_version=dump_version)
         return DeliveryResult(Settlement.ACK, terminal_outcome)
 
     class DeliveryTelemetryObserver:
@@ -2022,6 +2030,7 @@ async def main() -> None:
         durable_refresh_recovery_task, \
         durable_refresh_paused, \
         seen_mode, \
+        version_guard, \
         seen_min_fraction, \
         seen_keeper_interval
 
@@ -2114,6 +2123,9 @@ async def main() -> None:
         # gm-discogs-sql-loader-g77f: read-only as well. Without the schema the loader touches.
         schema_present = requested_seen_mode is not SeenMode.TOUCH and await probe_seen_lists(connection_pool, logger)
         seen_mode = effective_mode(requested_seen_mode, schema_present, logger)
+        # gm-discogs-sql-loader-xiyf: read-only too, and before any consumer starts. Without the
+        # column the guard stays off and the writes name no such column.
+        version_guard = await probe_dump_version_columns(connection_pool, logger)
         # A reset while this service was down (a crash, a restore, an upgrade) is repaired now,
         # before any extraction is consumed, rather than at the type's next terminal signal.
         await keep_seen_lists()
@@ -2152,7 +2164,7 @@ async def main() -> None:
             validate_stall_s(BATCH_STALL_S, BATCH_MAX_HOLD_S)
         except ValueError as e:
             raise StartupFailure(str(e)) from e
-        batch_processor = PostgreSQLBatchProcessor(connection_pool, batch_config(), write_admission, seen_mode)
+        batch_processor = PostgreSQLBatchProcessor(connection_pool, batch_config(), write_admission, seen_mode, version_guard)
         logger.info(
             "🚀 Async batch processing enabled",
             batch_size=BATCH_SIZE,

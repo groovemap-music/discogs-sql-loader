@@ -165,7 +165,13 @@ the DLQ is empty. Deal with it only after that run's `extraction_complete` has s
 what holds the veto across a restart until the signal records it on the latch, so clearing it earlier,
 with a restart in between, loses the veto. Look at what is there first, then do one of these:
 
-- Replay the records once the cause is fixed, so their rows refresh. No GrooveMap tool does this. Use
+- Replay the records once the cause is fixed, so their rows refresh. **Check the startup log first.**
+  While it says `Out-of-order guard disabled`, a replay is safe only before the next dump's records
+  for that entity arrive: a dead letter replayed after them writes last month's record over this
+  month's row and refreshes its `updated_at`, so the purge keeps it too. Purge such a DLQ instead.
+  With `Out-of-order guard enabled`, a record older than its stored row is acknowledged without
+  writing anything (outcome `superseded`), so a late replay is harmless. See
+  [Record ordering](database-schema.md#record-ordering). No GrooveMap tool does the replay. Use
   a shovel from the `.dlq` to the entity's live queue, or the RabbitMQ management UI's move-messages
   action on the `.dlq`. Both need the `rabbitmq_shovel` plugin, and the UI action also needs
   `rabbitmq_shovel_management`; the deployment does not enable them, so enable them first.
@@ -380,7 +386,7 @@ Instruments recorded from the per-message handler and the batch processor:
 
 | Metric | Attributes |
 | --- | --- |
-| `groovemap.pipeline.messages` | `source=discogs`, `entity`, `outcome=processed\|skipped\|failed` |
+| `groovemap.pipeline.messages` | `source=discogs`, `entity`, `outcome=processed\|skipped\|media_backfilled\|superseded\|failed` |
 | `groovemap.pipeline.message.duration` | `source`, `entity` |
 | `groovemap.pipeline.batch.size` | `store=postgresql`, `entity` |
 | `groovemap.pipeline.batch.flush.duration` | `store=postgresql`, `entity`, `outcome=success\|failed` |

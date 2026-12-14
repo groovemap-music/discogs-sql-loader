@@ -10,6 +10,7 @@ from psycopg.types.json import Jsonb
 
 from tableinator.graph_writer import write_document_graph
 from tableinator.identity import alias_ref, alias_targets, attach_alias_targets
+from tableinator.record_version import DUMP_VERSION_COLUMN, accepts, is_superseded
 from tableinator.seen_list import SeenMode, append_seen
 
 
@@ -20,27 +21,36 @@ if TYPE_CHECKING:
     from common import WriteAdmission
 
 
-def _upsert(data_type: str) -> sql.Composed:
-    """Return the set-based entity upsert, whose arrays are `_process_batch`'s record columns."""
-    if data_type == "releases":
-        return sql.SQL(
-            "INSERT INTO {table} (hash, data_id, data, media, gm_item_id, updated_at) "
-            "SELECT incoming.hash, incoming.data_id, incoming.data, incoming.media, incoming.gm_item_id, NOW() "
-            "FROM unnest(%b::text[], %b::text[], %b::jsonb[], %b::jsonb[], %b::uuid[]) "
-            "AS incoming(hash, data_id, data, media, gm_item_id) "
-            "ON CONFLICT (data_id) DO UPDATE "
-            "SET hash = EXCLUDED.hash, data = EXCLUDED.data, media = EXCLUDED.media, "
-            "gm_item_id = EXCLUDED.gm_item_id, updated_at = NOW()"
-        ).format(table=sql.Identifier(data_type))
+def _upsert(data_type: str, *, versioned: bool = False) -> sql.Composed:
+    """Return the set-based entity upsert, whose arrays are `_process_batch`'s record columns.
+
+    The versioned spelling also stores each record's `dump_version`, refuses to replace a row a
+    newer dump wrote (`tableinator.record_version`), and returns the id of every row it wrote, so a
+    refused record is exactly an id it does not return.
+    """
+    columns = ["hash", "data_id", "data", *(["media"] if data_type == "releases" else []), "gm_item_id"]
+    types = ["text", "text", "jsonb", *(["jsonb"] if data_type == "releases" else []), "uuid"]
+    if versioned:
+        columns.append(DUMP_VERSION_COLUMN)
+        types.append("text")
+    table = sql.Identifier(data_type)
+    assigned = [column for column in columns if column != "data_id"]
     return sql.SQL(
-        "INSERT INTO {table} (hash, data_id, data, gm_item_id, updated_at) "
-        "SELECT incoming.hash, incoming.data_id, incoming.data, incoming.gm_item_id, NOW() "
-        "FROM unnest(%b::text[], %b::text[], %b::jsonb[], %b::uuid[]) "
-        "AS incoming(hash, data_id, data, gm_item_id) "
+        "INSERT INTO {table} ({columns}, updated_at) "
+        "SELECT {incoming}, NOW() "
+        "FROM unnest({arrays}) "
+        "AS incoming({columns}) "
         "ON CONFLICT (data_id) DO UPDATE "
-        "SET hash = EXCLUDED.hash, data = EXCLUDED.data, "
-        "gm_item_id = EXCLUDED.gm_item_id, updated_at = NOW()"
-    ).format(table=sql.Identifier(data_type))
+        "SET {assignments}, updated_at = NOW() "
+        "{condition}"
+    ).format(
+        table=table,
+        columns=sql.SQL(", ").join(sql.Identifier(column) for column in columns),
+        incoming=sql.SQL(", ").join(sql.Identifier("incoming", column) for column in columns),
+        arrays=sql.SQL(", ").join(sql.SQL("%b::{}[]").format(sql.SQL(type_)) for type_ in types),
+        assignments=sql.SQL(", ").join(sql.SQL("{column} = EXCLUDED.{column}").format(column=sql.Identifier(column)) for column in assigned),
+        condition=sql.SQL("WHERE {} RETURNING {}.data_id").format(accepts(table), table) if versioned else sql.SQL(""),
+    )
 
 
 def _backfill(column: str, column_type: str, data_type: str) -> sql.Composed:
@@ -50,6 +60,35 @@ def _backfill(column: str, column_type: str, data_type: str) -> sql.Composed:
         "FROM unnest(%b::{type}[], %b::text[]) AS incoming(value, data_id) "
         "WHERE {table}.data_id = incoming.data_id"
     ).format(table=sql.Identifier(data_type), column=sql.Identifier(column), type=sql.SQL(column_type))
+
+
+def _version_backfill(data_type: str) -> sql.Composed:
+    """Return the set-based UPDATE giving hash-unchanged, versionless rows the record's version.
+
+    It refreshes `updated_at` whatever it finds, as the other backfills do, because the rows it
+    names are left out of the plain refresh. It fills only a version that is still NULL, so a
+    concurrent write of a newer dump keeps its own.
+    """
+    return sql.SQL(
+        "UPDATE {table} SET {column} = COALESCE({table}.{column}, incoming.value), updated_at = NOW() "
+        "FROM unnest(%b::text[], %b::text[]) AS incoming(value, data_id) "
+        "WHERE {table}.data_id = incoming.data_id"
+    ).format(table=sql.Identifier(data_type), column=sql.Identifier(DUMP_VERSION_COLUMN))
+
+
+def _newest(messages: Sequence[BatchRecord]) -> list[BatchRecord]:
+    """Return one delivery per document: the newest dump's, and the later arrival between equals.
+
+    A set-based upsert may not touch a row twice, and a superseded payload has nothing left to
+    assert. A batch can hold a replayed dead letter beside the current dump's record for the same
+    id, in either order, so arrival order alone would let the older one win.
+    """
+    newest: dict[str, BatchRecord] = {}
+    for msg in messages:
+        held = newest.get(msg.data_id)
+        if held is None or not is_superseded(msg.dump_version, held.dump_version):
+            newest[msg.data_id] = msg
+    return list(newest.values())
 
 
 def _unzipped(rows: Sequence[tuple[Any, ...]]) -> list[list[Any]]:
@@ -64,14 +103,18 @@ class BatchRecord(Protocol):
     data_id: str
     data: dict[str, Any]
     sha256: str
+    # The producer's `dump_version`, already taken out of `data` (`record_version.take_dump_version`).
+    dump_version: str | None
 
 
 class BatchWriteResult(NamedTuple):
-    """Records skipped by hash and the subsets receiving a backfill."""
+    """Records skipped by hash, the subsets receiving a backfill, and records a newer dump superseded."""
 
     unchanged_ids: set[str]
     media_backfilled_ids: set[str]
     identity_backfilled_ids: set[str]
+    # Older than the stored row, so nothing was written for them (`tableinator.record_version`).
+    superseded_ids: frozenset[str] = frozenset()
 
 
 class PostgreSQLBatchWriter:
@@ -84,12 +127,15 @@ class PostgreSQLBatchWriter:
         media_resolver: Callable[[dict[str, Any]], dict[str, Any]],
         admission: WriteAdmission | None = None,
         seen_mode: SeenMode = SeenMode.TOUCH,
+        version_guard: bool = False,
     ) -> None:
         self.connection_pool = connection_pool
         self.logger = logger
         self.media_resolver = media_resolver
         self.admission = admission
         self.seen_mode = seen_mode
+        # On only once `probe_dump_version_columns` has found the column on every entity table.
+        self.version_guard = version_guard
 
     async def process_batch(
         self,
@@ -108,49 +154,50 @@ class PostgreSQLBatchWriter:
         messages: Sequence[BatchRecord],
     ) -> BatchWriteResult:
         """Run SQL while the caller holds the shared pool admission slot."""
-        # One write per document, the latest delivery of it. A set-based upsert may not touch
-        # a row twice, and a superseded payload has nothing left to assert.
-        latest = list({msg.data_id: msg for msg in messages}.values())
+        latest = _newest(messages)
+        guarded = self.version_guard
         async with self.connection_pool.connection() as conn:
             await conn.set_autocommit(False)
             async with conn.transaction(), conn.cursor() as cursor:
                 data_ids = [msg.data_id for msg in latest]
-                hash_query = (
-                    "SELECT data_id, hash, media IS NULL, gm_item_id IS NULL FROM {table} WHERE data_id = ANY(%s)"
-                    if data_type == "releases"
-                    else "SELECT data_id, hash, gm_item_id IS NULL FROM {table} WHERE data_id = ANY(%s)"
-                )
+                # The prior state of every row the batch names: its hash for the gate, whether its
+                # media and native identity still need a backfill, and, once the schema carries
+                # it, the dump that last changed it for the ordering guard.
+                selected = ["data_id", "hash", *(["media IS NULL"] if data_type == "releases" else []), "gm_item_id IS NULL"]
+                if guarded:
+                    selected.append(DUMP_VERSION_COLUMN)
                 await cursor.execute(  # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
-                    sql.SQL(hash_query).format(table=sql.Identifier(data_type)),
+                    sql.SQL("SELECT {selected} FROM {table} WHERE data_id = ANY(%s)").format(
+                        selected=sql.SQL(", ").join(sql.SQL(column) for column in selected), table=sql.Identifier(data_type)
+                    ),
                     (data_ids,),
                 )
-                existing_rows = await cursor.fetchall()
-                existing_hashes = {row[0]: row[1] for row in existing_rows}
-                media_is_null_ids = {row[0] for row in existing_rows if row[2]} if data_type == "releases" else set()
-                # `gm_item_id IS NULL` is the last column either query selects, so its index
-                # follows the release-only `media IS NULL` column when that one is present.
-                identity_column = 3 if data_type == "releases" else 2
-                identity_is_null_ids = {row[0] for row in existing_rows if row[identity_column]}
+                existing_rows = [dict(zip(selected, row, strict=True)) for row in await cursor.fetchall()]
+                existing_hashes = {row["data_id"]: row["hash"] for row in existing_rows}
+                media_is_null_ids = {row["data_id"] for row in existing_rows if row.get("media IS NULL")}
+                identity_is_null_ids = {row["data_id"] for row in existing_rows if row["gm_item_id IS NULL"]}
+                stored_versions: dict[str, str | None] = {row["data_id"]: row.get(DUMP_VERSION_COLUMN) for row in existing_rows}
+
+                # The ordering guard (tableinator.record_version): a record older than its stored
+                # row writes nothing in this batch, not even the refresh or seen entry that would
+                # keep a row the newer dump dropped. The upsert below repeats the test, for a row
+                # a concurrent batch wrote after this read.
+                superseded_ids: set[str] = set()
+                if guarded:
+                    superseded_ids = {msg.data_id for msg in latest if is_superseded(msg.dump_version, stored_versions.get(msg.data_id))}
+                current = [msg for msg in latest if msg.data_id not in superseded_ids]
 
                 # Native identity (ADR 0009): one resolve for the whole batch, on this
                 # transaction's own connection and before any write, so the batch is either
                 # fully identified or rolled back whole. `resolve_aliases` mints the misses
                 # and opens no SAVEPOINT, so a failure surfaces to this transaction.
-                refs = {msg.data_id: alias_ref(data_type, msg.data_id) for msg in latest}
+                refs = {msg.data_id: alias_ref(data_type, msg.data_id) for msg in current}
                 native_ids = await resolve_aliases(conn, list(refs.values()))
                 unresolved = sorted(data_id for data_id, ref in refs.items() if ref not in native_ids)
                 if unresolved:
                     # Every Discogs entity kind is a catalog kind, so a miss here is a broken
                     # assumption rather than a retryable outage: fail the batch as poison.
                     raise RuntimeError(f"resolve_aliases returned no native id for {data_type}: {unresolved}")
-
-                # Identifier aliases (ADR 0011): every release in the batch contributes, not
-                # only the ones whose hash changed. The existing-rows SELECT reads the entity
-                # table and cannot see whether a row's aliases were ever attached, so a row
-                # skipped by hash is exactly the row whose aliases are most likely missing.
-                # Attaching is idempotent, so re-attaching a present alias costs one conflicted
-                # INSERT row and nothing else.
-                alias_attachments = alias_targets(data_type, [(msg.data, native_ids[refs[msg.data_id]]) for msg in latest])
 
                 records_to_upsert: list[tuple[Any, ...]] = []
                 # The documents the hash gate let through, so the graph rows derived below
@@ -159,7 +206,8 @@ class PostgreSQLBatchWriter:
                 unchanged_ids: list[str] = []
                 media_backfills: list[tuple[Jsonb, str]] = []
                 identity_backfills: list[tuple[uuid.UUID, str]] = []
-                for msg in latest:
+                version_backfills: list[tuple[str, str]] = []
+                for msg in current:
                     native_id = native_ids[refs[msg.data_id]]
                     existing_hash = existing_hashes.get(msg.data_id)
                     if existing_hash == msg.sha256:
@@ -168,23 +216,23 @@ class PostgreSQLBatchWriter:
                             media_backfills.append((Jsonb(self.media_resolver(msg.data)), msg.data_id))
                         if msg.data_id in identity_is_null_ids:
                             identity_backfills.append((native_id, msg.data_id))
+                        # The version is not part of the gate, so an unchanged row keeps the
+                        # version of its last change; only a row with none yet is given one.
+                        if guarded and msg.dump_version is not None and stored_versions.get(msg.data_id) is None:
+                            version_backfills.append((msg.dump_version, msg.data_id))
                         continue
                     changed_documents.append((msg.data_id, msg.data))
+                    record: tuple[Any, ...] = (msg.sha256, msg.data_id, Jsonb(msg.data))
                     if data_type == "releases":
-                        records_to_upsert.append(
-                            (
-                                msg.sha256,
-                                msg.data_id,
-                                Jsonb(msg.data),
-                                Jsonb(self.media_resolver(msg.data)),
-                                native_id,
-                            )
-                        )
-                    else:
-                        records_to_upsert.append((msg.sha256, msg.data_id, Jsonb(msg.data), native_id))
+                        record = (*record, Jsonb(self.media_resolver(msg.data)))
+                    record = (*record, native_id)
+                    if guarded:
+                        record = (*record, msg.dump_version)
+                    records_to_upsert.append(record)
 
                 media_backfilled_ids = {data_id for _media, data_id in media_backfills}
                 identity_backfilled_ids = {data_id for _native_id, data_id in identity_backfills}
+                version_backfilled_ids = {data_id for _version, data_id in version_backfills}
 
                 if unchanged_ids:
                     self.logger.debug(
@@ -193,12 +241,13 @@ class PostgreSQLBatchWriter:
                         skipped=len(unchanged_ids) - len(media_backfills),
                         media_backfilled=len(media_backfills),
                         identity_backfilled=len(identity_backfills),
+                        version_backfilled=len(version_backfills),
                     )
                     # A backfill UPDATE carries its own NOW(), so the rows it touches are
                     # excluded from the plain updated_at refresh rather than written twice. In
                     # seen mode there is no refresh at all: the seen list below records that
                     # the extraction saw these rows, and the purge reads it instead.
-                    backfilled_ids = media_backfilled_ids | identity_backfilled_ids
+                    backfilled_ids = media_backfilled_ids | identity_backfilled_ids | version_backfilled_ids
                     refresh_ids = [data_id for data_id in unchanged_ids if data_id not in backfilled_ids]
                     if refresh_ids and self.seen_mode.touches:
                         await cursor.execute(  # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
@@ -222,23 +271,54 @@ class PostgreSQLBatchWriter:
                     )
                     await cursor.execute(_backfill("gm_item_id", "uuid", data_type), _unzipped(identity_backfills))
 
+                if version_backfills:
+                    self.logger.info(
+                        "🧭 Backfilled dump_version on hash-unchanged rows",
+                        data_type=data_type,
+                        version_backfilled=len(version_backfills),
+                    )
+                    await cursor.execute(_version_backfill(data_type), _unzipped(version_backfills))
+
                 if records_to_upsert:
                     # Sorted so writers redelivered the same documents lock them in one order.
                     records_to_upsert.sort(key=itemgetter(1))
-                    await cursor.execute(_upsert(data_type), _unzipped(records_to_upsert))
+                    await cursor.execute(_upsert(data_type, versioned=guarded), _unzipped(records_to_upsert))
+                    # Refused by the upsert's own ordering test: a concurrent batch wrote a newer
+                    # dump's row after the read above. Nothing else is written for them either.
+                    refused = {record[1] for record in records_to_upsert} - {str(row[0]) for row in await cursor.fetchall()} if guarded else set()
+                    if refused:
+                        superseded_ids |= refused
+                        changed_documents = [(data_id, data) for data_id, data in changed_documents if data_id not in refused]
 
                     self.logger.debug(
                         "🐘 Batch upserted records",
                         data_type=data_type,
-                        upserted=len(records_to_upsert),
+                        upserted=len(records_to_upsert) - len(refused),
                         skipped=len(unchanged_ids) - len(media_backfills),
                         media_backfilled=len(media_backfills),
                         identity_backfilled=len(identity_backfills),
+                        version_backfilled=len(version_backfills),
                     )
 
-                # One attach per batch, after the upsert and on this transaction's own
-                # connection, so the aliases and the rows they point at commit or roll back
-                # together.
+                if superseded_ids:
+                    self.logger.info(
+                        "⏭️ Skipped records older than the stored row",
+                        data_type=data_type,
+                        superseded=len(superseded_ids),
+                        sample=sorted(superseded_ids)[:5],
+                    )
+                current = [msg for msg in current if msg.data_id not in superseded_ids]
+
+                # Identifier aliases (ADR 0011): every release in the batch contributes, not
+                # only the ones whose hash changed. The existing-rows SELECT reads the entity
+                # table and cannot see whether a row's aliases were ever attached, so a row
+                # skipped by hash is exactly the row whose aliases are most likely missing.
+                # Attaching is idempotent, so re-attaching a present alias costs one conflicted
+                # INSERT row and nothing else. One attach per batch, after the upsert and on this
+                # transaction's own connection, so the aliases and the rows they point at commit
+                # or roll back together. A superseded record attaches nothing: its aliases could
+                # be ones the newer dump dropped.
+                alias_attachments = alias_targets(data_type, [(msg.data, native_ids[refs[msg.data_id]]) for msg in current])
                 await attach_alias_targets(conn, alias_attachments, self.logger, data_type)
 
                 # The graph vertices and edges each changed document asserts, on this same
@@ -250,8 +330,9 @@ class PostgreSQLBatchWriter:
                 # this same transaction, so a batch that rolls back appends nothing and a
                 # committed one has always appended. Appending changed and new rows too, which
                 # the purge's age test would keep anyway, is what makes the seen count
-                # comparable to the extractor's record_counts.
+                # comparable to the extractor's record_counts. A superseded record is not
+                # evidence that this extraction saw the document, so it is not appended.
                 if self.seen_mode.appends:
-                    await append_seen(cursor, data_type, data_ids)
+                    await append_seen(cursor, data_type, [msg.data_id for msg in current])
 
-                return BatchWriteResult(set(unchanged_ids), media_backfilled_ids, identity_backfilled_ids)
+                return BatchWriteResult(set(unchanged_ids), media_backfilled_ids, identity_backfilled_ids, frozenset(superseded_ids))
