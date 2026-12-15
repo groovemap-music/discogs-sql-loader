@@ -28,7 +28,7 @@ from common import (
     start_event_loop_monitor,
 )
 from common.postgres_resilient import PostgreSQLFailureClassifier
-from orjson import loads
+from meteorjson import loads
 
 from tableinator import telemetry
 from tableinator.batch_processor import (

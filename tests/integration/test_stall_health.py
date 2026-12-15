@@ -19,7 +19,7 @@ import aiormq
 import pytest
 import pytest_asyncio
 from common import AsyncPostgreSQLPool, WriteAdmission
-from orjson import dumps
+from meteorjson import dumps
 from psycopg import OperationalError
 
 import tableinator.tableinator as service
