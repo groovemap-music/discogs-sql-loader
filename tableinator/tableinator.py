@@ -5,7 +5,7 @@ import signal
 import sys
 import time
 from asyncio import run
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -78,7 +78,7 @@ from tableinator.queue_names import (
 from tableinator.queue_names import (
     dead_letter_queue_name as catalog_dead_letter_queue_name,
 )
-from tableinator.record_persistence import PostgreSQLRecordPersistence
+from tableinator.record_persistence import PostgreSQLRecordPersistence, purge_input_defect
 from tableinator.record_version import probe_dump_version_columns, take_dump_version
 from tableinator.seen_list import (
     DEFAULT_KEEPER_INTERVAL_S,
@@ -156,6 +156,26 @@ CONSUMER_CANCEL_DELAY = int(os.environ.get("CONSUMER_CANCEL_DELAY", "300"))  # D
 PURGE_MAX_DELETE_FRACTION = float(
     os.environ.get("PURGE_MAX_DELETE_FRACTION", "0.90")
 )  # Default 90% - refuse purges that would delete this share or more of a table
+
+# ── gm-discogs-sql-loader-1hjp: a terminal marker that fails ─────────────────
+# A nack does not spend x-delivery-limit, so an extraction_complete nacked back onto a queue
+# its consumer still holds is redelivered at once, purged again, and nacked again: thousands
+# of times a second, forever, with nothing dead-lettered. A marker that cannot be parsed is
+# refused to the DLQ (`purge_input_defect`). Any other failure of its purge (or of the inline
+# derived-relation refresh after it) cancels that one type's consumer, waits for cancel-ok, and
+# only then requeues the marker; the consumer comes back after a backoff that doubles per
+# consecutive failure, up to TERMINAL_RETRY_MAX_S. The durable handoff has its own, stricter
+# pause (`pause_durable_consumers`), which closes every type.
+TERMINAL_RETRY_BASE_S = float(os.environ.get("TERMINAL_RETRY_BASE_S", "5"))
+TERMINAL_RETRY_MAX_S = float(os.environ.get("TERMINAL_RETRY_MAX_S", "300"))
+# Consecutive terminal failures per type; cleared when the type's marker settles.
+terminal_retry_attempts: dict[str, int] = {}
+# When each paused type may be resubscribed, on the monotonic clock. Every resubscription path
+# honours it, so the stuck-state and parked-marker recoveries cannot undo the pause early.
+terminal_retry_resume_at: dict[str, float] = {}
+terminal_retry_tasks: dict[str, asyncio.Task[None]] = {}
+# The health payload's view of the pauses: stage, attempts, the wait, and the failure's type only.
+terminal_retry_health: dict[str, dict[str, Any]] = {}
 
 # ── gm-discogs-sql-loader-g77f: reload seen lists ────────────────────────────
 # How the loader proves a reload saw a row: touch (rewrite updated_at), shadow (touch and append
@@ -308,6 +328,7 @@ def get_health_data() -> dict[str, Any]:
         is_stuck
         or bool(stalled_batches)
         or consumer_cancellation_failed
+        or bool(terminal_retry_health)
         or (durable_refresh_active and (not durable_refresh_ready or durable_refresh_health.get("status") == "degraded"))
     ):
         status = "unhealthy"
@@ -328,6 +349,8 @@ def get_health_data() -> dict[str, Any]:
         "completed_files": list(completed_files),
         # Expected waits, not faults: types whose consumer is cancelled until their terminal marker arrives.
         "awaiting_extraction_complete": types_awaiting_marker(),
+        # Types whose terminal marker failed to purge or refresh, and whose consumer is paused until a backed-off retry.
+        "terminal_retry": {data_type: dict(state) for data_type, state in terminal_retry_health.items()},
         # A refresh that is silently not happening is the failure this field exists to surface.
         "derived_relation_refresh": ("degraded" if not durable_refresh_ready else str(durable_refresh_health.get("status", "starting")))
         if durable_refresh_active
@@ -526,8 +549,9 @@ async def cancel_all_consumers() -> None:
     """
     global consumer_cancellation_failed
 
-    # Prevent completion timers from racing shutdown's confirmed cancellation RPCs.
-    pending = list(consumer_cancel_tasks.values())
+    # Prevent completion timers and terminal-retry resubscriptions from racing shutdown's
+    # confirmed cancellation RPCs.
+    pending = [*consumer_cancel_tasks.values(), *terminal_retry_tasks.values()]
     for task in pending:
         task.cancel()
     if pending:
@@ -675,6 +699,150 @@ async def _close_delivery_channels() -> None:
             await asyncio.wait_for(channel.close(), timeout=CONSUMER_CANCEL_TIMEOUT)
 
 
+def terminal_retry_pending(data_type: str) -> bool:
+    """Whether ``data_type``'s consumer is paused until a backed-off retry of its terminal marker."""
+    resume_at = terminal_retry_resume_at.get(data_type)
+    return resume_at is not None and time.monotonic() < resume_at
+
+
+def clear_terminal_retry(data_type: str) -> None:
+    """Forget a type's terminal failures once its marker has settled, acked or dead-lettered."""
+    terminal_retry_attempts.pop(data_type, None)
+    terminal_retry_resume_at.pop(data_type, None)
+    terminal_retry_health.pop(data_type, None)
+    task = terminal_retry_tasks.pop(data_type, None)
+    if task is not None and task is not asyncio.current_task():
+        task.cancel()
+
+
+async def _stop_consumer_for_terminal_retry(data_type: str) -> bool:
+    """Stop ``data_type``'s deliveries before its failed terminal marker goes back to the queue.
+
+    True when cancel-ok confirmed the consumer stopped, or none is subscribed, so the caller may
+    nack the marker. False when the type's own channel had to be closed instead, which has
+    already returned the marker to the queue, or when not even that could be confirmed: the
+    marker must then stay unacked, and `consumer_cancellation_failed` has the periodic checker
+    close the transport. Other types keep consuming in the first two cases.
+    """
+    global consumer_cancellation_failed
+
+    consumer_tag = consumer_tags.get(data_type)
+    if consumer_tag is None:
+        return True
+    queue = queues.get(data_type)
+    if queue is not None:
+        try:
+            # Wait for cancel-ok: `nowait=True` would let the nack below race a live subscriber.
+            await asyncio.wait_for(queue.cancel(consumer_tag, nowait=False, timeout=CONSUMER_CANCEL_TIMEOUT), timeout=CONSUMER_CANCEL_TIMEOUT)
+        except Exception as exc:
+            logger.error("❌ Could not confirm the consumer cancel before a terminal retry", data_type=data_type, error_type=type(exc).__name__)
+        else:
+            if consumer_tags.get(data_type) == consumer_tag:
+                consumer_tags.pop(data_type, None)
+                telemetry.record_consumer_stopped()
+            return True
+    channel = delivery_channels.get(data_type)
+    if channel is not None:
+        try:
+            await asyncio.wait_for(channel.close(), timeout=CONSUMER_CANCEL_TIMEOUT)
+        except Exception as exc:
+            if getattr(channel, "is_closed", False) is not True:
+                logger.error("❌ Could not close the delivery channel before a terminal retry", data_type=data_type, error_type=type(exc).__name__)
+                consumer_cancellation_failed = True
+                return False
+        if delivery_channels.get(data_type) is channel:
+            delivery_channels.pop(data_type, None)
+        if consumer_tags.get(data_type) == consumer_tag:
+            consumer_tags.pop(data_type, None)
+            telemetry.record_consumer_stopped()
+        return False
+    consumer_cancellation_failed = True
+    return False
+
+
+async def pause_for_terminal_retry(data_type: str, message: AbstractIncomingMessage, stage: str, error_type: str) -> None:
+    """Requeue a terminal marker whose purge or refresh failed, without letting it hot-loop.
+
+    Only this type's consumer stops: the failure is this type's purge, and the other types'
+    records and markers have nothing to wait for. Every consecutive failure doubles the wait,
+    from TERMINAL_RETRY_BASE_S up to TERMINAL_RETRY_MAX_S, and the type's health entry says so.
+    """
+    attempt = terminal_retry_attempts.get(data_type, 0) + 1
+    terminal_retry_attempts[data_type] = attempt
+    delay = min(TERMINAL_RETRY_BASE_S * 2 ** min(attempt - 1, 20), TERMINAL_RETRY_MAX_S)
+    terminal_retry_resume_at[data_type] = time.monotonic() + delay
+    terminal_retry_health[data_type] = {
+        "stage": stage,
+        "attempts": attempt,
+        "retry_in_s": delay,
+        "retry_at": (datetime.now(UTC) + timedelta(seconds=delay)).isoformat(),
+        "error_type": error_type,
+    }
+    # A grace-period cancel scheduled by an earlier file_complete would race the cancel below.
+    pending_cancel = consumer_cancel_tasks.pop(data_type, None)
+    if pending_cancel is not None:
+        pending_cancel.cancel()
+    if await _stop_consumer_for_terminal_retry(data_type):
+        try:
+            await message.nack(requeue=True)
+        except Exception as exc:
+            # Its channel is gone, and closing a channel returns its unacked deliveries.
+            logger.warning(
+                "⚠️ Could not requeue the terminal marker; its channel closure returns it", data_type=data_type, error_type=type(exc).__name__
+            )
+    previous = terminal_retry_tasks.get(data_type)
+    if previous is not None:
+        previous.cancel()
+    terminal_retry_tasks[data_type] = asyncio.create_task(_resume_after_terminal_backoff(data_type))
+    logger.error(
+        "❌ extraction_complete failed — paused this type's consumer until a backed-off retry",
+        data_type=data_type,
+        stage=stage,
+        attempt=attempt,
+        retry_in_s=delay,
+        error_type=error_type,
+    )
+
+
+async def _resume_terminal_retry_consumer(data_type: str) -> bool:
+    """Resubscribe ``data_type`` once its backoff has passed. True once it is consuming again."""
+    # A closed durable gate or an unconfirmed cancel belongs to its own recovery, which runs
+    # first: until then a tag still listed here may be the uncertain one, not a live consumer.
+    if consumer_cancellation_failed or (durable_refresh_active and (durable_refresh_paused or not durable_refresh_ready)):
+        return False
+    if data_type in consumer_tags:
+        return True
+    if active_connection is None:
+        await _recover_consumers()
+        return data_type in consumer_tags
+    try:
+        consumer_tags[data_type] = await _start_consumer(data_type)
+    except Exception as exc:
+        logger.error("❌ Could not resubscribe for a terminal retry", data_type=data_type, error_type=type(exc).__name__)
+        delivery_channels.pop(data_type, None)
+        return False
+    telemetry.record_consumer_started()
+    last_message_time[data_type] = time.time()
+    logger.info("🔁 Resubscribed to retry extraction_complete", data_type=data_type, attempt=terminal_retry_attempts.get(data_type))
+    return True
+
+
+async def _resume_after_terminal_backoff(data_type: str) -> None:
+    """Wait out ``data_type``'s backoff, then resubscribe it, retrying until it consumes again."""
+    try:
+        while not shutdown_requested:
+            wait = terminal_retry_resume_at.get(data_type, 0.0) - time.monotonic()
+            if wait > 0:
+                await asyncio.sleep(wait)
+                continue
+            if await _resume_terminal_retry_consumer(data_type):
+                return
+            await asyncio.sleep(TERMINAL_RETRY_BASE_S)
+    finally:
+        if terminal_retry_tasks.get(data_type) is asyncio.current_task():
+            terminal_retry_tasks.pop(data_type, None)
+
+
 async def attempt_durable_recovery() -> bool:
     """Reopen delivery only after schema and every failed signal are committed.
 
@@ -812,8 +980,12 @@ async def close_database_after_broker_drain() -> bool:
 
 
 async def check_all_consumers_idle() -> bool:
-    """Check if all consumers are cancelled (idle) AND all files completed."""
-    return len(consumer_tags) == 0 and len(DATA_TYPES) == len(completed_files)
+    """Check if all consumers are cancelled (idle) AND all files completed.
+
+    A type waiting out a terminal retry is not idle: its marker is still queued, and its resume
+    task will resubscribe on the open connection.
+    """
+    return len(consumer_tags) == 0 and len(DATA_TYPES) == len(completed_files) and not terminal_retry_tasks
 
 
 async def check_consumers_unexpectedly_dead() -> bool:
@@ -827,7 +999,8 @@ async def check_consumers_unexpectedly_dead() -> bool:
         True if consumers must be re-established
     """
     no_active_consumers = len(consumer_tags) == 0
-    files_incomplete = len(completed_files) < len(DATA_TYPES)
+    # A type paused for a backed-off terminal retry did not die; its own task resumes it.
+    files_incomplete = any(t not in completed_files and not terminal_retry_pending(t) for t in DATA_TYPES)
 
     return no_active_consumers and files_incomplete and not shutdown_requested
 
@@ -973,7 +1146,8 @@ async def recover_parked_markers() -> bool:
     resumed = False
     for data_type in pending:
         depth = await queue_depth(data_type)
-        if not depth or data_type in consumer_tags or active_connection is None:
+        # A type paused for a backed-off terminal retry is parked on purpose; its own task resumes it.
+        if not depth or data_type in consumer_tags or terminal_retry_pending(data_type) or active_connection is None:
             continue
         try:
             consumer_tags[data_type] = await _start_consumer(data_type)
@@ -1239,7 +1413,8 @@ async def _recover_consumers() -> None:
             # are permanently gated off, silently starving that data type.
             pending_counts = dict(queues_with_messages)
             for data_type in DATA_TYPES:
-                if data_type in queues and data_type not in consumer_tags:
+                # A type paused for a backed-off terminal retry stays paused; its own task resumes it.
+                if data_type in queues and data_type not in consumer_tags and not terminal_retry_pending(data_type):
                     consumer_tag = await _start_consumer(data_type)
                     consumer_tags[data_type] = consumer_tag
                     telemetry.record_consumer_started()
@@ -1572,13 +1747,31 @@ async def _process_data_message(message: AbstractIncomingMessage, data_type: str
                     logger.error("❌ Refusing versionless or unordered terminal extraction signal", data_type=data_type)
                     await message.nack(requeue=False)
                     record_terminal("failed", "invalid_extraction_version")
+                    clear_terminal_retry(data_type)
                     return
+
+            # A marker whose purge inputs cannot be parsed fails the same way on every delivery,
+            # so it is refused to the DLQ like an unordered version above, never requeued: a nack
+            # does not spend x-delivery-limit, and it would come straight back forever.
+            marker_defect = purge_input_defect(data, data_type)
+            if marker_defect is not None:
+                derived_relation_refresh_last_refused = {
+                    "at": datetime.now(UTC).isoformat(),
+                    "data_type": data_type,
+                    "reason": marker_defect,
+                }
+                logger.error("❌ Refusing an extraction_complete that cannot be parsed", data_type=data_type, reason=marker_defect)
+                await message.nack(requeue=False)
+                record_terminal("failed", "invalid_extraction_marker")
+                clear_terminal_retry(data_type)
+                return
 
             # Purge stale rows from prior extractions, unless a record of this type is in the
             # DLQ: it was never upserted, so its row's updated_at was never refreshed and would
             # otherwise look stale and get purged. The veto is written to the latch first, so it
             # holds for a redelivery of this signal and can be counted across dumps.
             purge_ok = True
+            purge_error_type: str | None = None
             veto_reason = await purge_veto_reason(data_type, data)
             purge_vetoed = veto_reason is not None
             if purge_vetoed:
@@ -1590,6 +1783,8 @@ async def _process_data_message(message: AbstractIncomingMessage, data_type: str
                 purge_ok = await persist_purge_veto(data_type, data)
                 if purge_ok:
                     await start_seen_list(data_type, data.get("started_at", ""))
+                else:
+                    purge_error_type = "purge_veto_unrecorded"
             elif connection_pool is not None:
                 seen_veto: str | None = None
                 try:
@@ -1601,11 +1796,13 @@ async def _process_data_message(message: AbstractIncomingMessage, data_type: str
                     )
                 except Exception as purge_exc:
                     logger.error(
-                        "❌ Purge failed, nacking extraction_complete for retry",
+                        "❌ Purge failed, requeueing extraction_complete for a backed-off retry",
                         data_type=data_type,
+                        error_type=type(purge_exc).__name__,
                         error=str(purge_exc),
                     )
                     purge_ok = False
+                    purge_error_type = type(purge_exc).__name__
                 if seen_veto is not None:
                     # A seen list that is lost or short is recorded exactly like a dead-letter
                     # veto, so a redelivery stays vetoed and the consecutive-veto alert counts it.
@@ -1613,6 +1810,8 @@ async def _process_data_message(message: AbstractIncomingMessage, data_type: str
                     purge_ok = await persist_purge_veto(data_type, data)
                     if purge_ok:
                         await start_seen_list(data_type, data.get("started_at", ""))
+                    else:
+                        purge_error_type = "purge_veto_unrecorded"
 
             # Record the terminal signal only after this type's purge. Durable mode
             # commits the fourth signal and a scheduled job before ack; its worker
@@ -1620,6 +1819,7 @@ async def _process_data_message(message: AbstractIncomingMessage, data_type: str
             # Explicit inline rollback still runs that pass before ack and nacks on
             # failure. Both paths use the same latch and refresh implementation.
             refresh_ok = True
+            refresh_error_type: str | None = None
             durable_handoff_failed = False
             if purge_ok and durable_refresh_active:
                 if connection_pool is None or not durable_refresh_ready:
@@ -1709,11 +1909,13 @@ async def _process_data_message(message: AbstractIncomingMessage, data_type: str
                         pass
                     except Exception as refresh_exc:
                         logger.error(
-                            "❌ Derived-relation refresh failed, nacking extraction_complete for retry",
+                            "❌ Derived-relation refresh failed, requeueing extraction_complete for a backed-off retry",
                             data_type=data_type,
+                            error_type=type(refresh_exc).__name__,
                             error=str(refresh_exc),
                         )
                         refresh_ok = False
+                        refresh_error_type = type(refresh_exc).__name__
             # ── end gm-discogs-sql-loader-2eg.3 ──────────────────────────────
 
             if purge_ok and refresh_ok:
@@ -1736,6 +1938,7 @@ async def _process_data_message(message: AbstractIncomingMessage, data_type: str
                     await schedule_consumer_cancellation(data_type, queues[data_type])
 
                 await message.ack()
+                clear_terminal_retry(data_type)
                 # Only now is this process's flag spent; the latch and the DLQ still hold. Cleared any earlier, a failed commit or ack
                 # would redeliver this signal with the veto gone, and it would purge rows
                 # whose records are still in the DLQ.
@@ -1751,7 +1954,13 @@ async def _process_data_message(message: AbstractIncomingMessage, data_type: str
                     # trying while this delivery remains unsettled.
                     record_terminal("failed", "durable_consumer_pause_failed")
                     return
-                await message.nack(requeue=True)
+                if durable_handoff_failed:
+                    # Every consumer is already paused, so this nack cannot hot-loop.
+                    await message.nack(requeue=True)
+                elif not purge_ok:
+                    await pause_for_terminal_retry(data_type, message, "purge", purge_error_type or "purge_failed")
+                else:
+                    await pause_for_terminal_retry(data_type, message, "refresh", refresh_error_type or "refresh_failed")
                 record_terminal("failed", "purge_failed" if not purge_ok else "refresh_failed")
             return
 

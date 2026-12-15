@@ -64,6 +64,12 @@ resubscribe. Before this, it waited for the idle reconnect, up to `QUEUE_CHECK_I
 for that long, `/health` lists the types in `awaiting_extraction_complete`; an operator
 console should treat a queue in that list as an expected wait, not a critical state.
 
+A type whose marker failed to purge or refresh is cancelled on purpose as well, and stays
+unsubscribed until its backoff passes (`terminal_retry` in `/health`; see
+[operations](operations.md)). The marker check, the stuck-state recovery, and the full queue
+probe all leave such a type alone until then, and the connection is not closed as idle while
+one waits.
+
 After every entity completes, the service closes its RabbitMQ connection. It reconnects
 on the next periodic queue check when new messages are available. The interval is
 controlled by `QUEUE_CHECK_INTERVAL` and defaults to one hour.

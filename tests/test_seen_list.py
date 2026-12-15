@@ -567,9 +567,9 @@ class TestTerminalSignal:
 
 
 def test_started_at_without_a_zone_is_utc() -> None:
-    from tableinator.record_persistence import _parse_started_at
+    from tableinator.record_persistence import parse_started_at
 
-    assert _parse_started_at("2026-11-01T00:00:00") == datetime(2026, 11, 1, tzinfo=UTC)
+    assert parse_started_at("2026-11-01T00:00:00") == datetime(2026, 11, 1, tzinfo=UTC)
 
 
 class TestReopenLostLists:
