@@ -1753,7 +1753,7 @@ class TestOnDataMessageExtended:
         tableinator.tableinator.connection_pool = None
 
         mock_message = AsyncMock(spec=AbstractIncomingMessage)
-        valid_data = {"id": "123", "name": "Test Artist"}
+        valid_data = {"id": "123", "name": "Test Artist", "sha256": "h"}
         mock_message.body = json.dumps(valid_data).encode()
         mock_message.routing_key = "artists"
 
@@ -4260,24 +4260,32 @@ class TestCoverageGaps:
             assert result["timestamp"].endswith("+00:00")
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("batch_mode", [False, True])
+    @pytest.mark.parametrize("extra", [{}, {"sha256": ""}, {"sha256": None}, {"sha256": 7}])
     @patch("tableinator.tableinator.shutdown_requested", False)
-    async def test_sha256_defaults_to_empty_string_in_batch_mode(self) -> None:
-        """Test data without sha256 field processed in batch mode (line 675)."""
+    async def test_a_record_without_a_usable_hash_is_dead_lettered_not_written(self, extra: dict[str, Any], batch_mode: bool) -> None:
+        """A missing hash was stored as '' and matched the next hashless version, so a changed
+        record was acked as unchanged and its row froze. It is invalid input: DLQ, no write."""
         mock_message = AsyncMock(spec=AbstractIncomingMessage)
-        mock_batch = AsyncMock()
-        # Message without sha256 field
-        data = {"id": "123", "name": "Test Artist"}
-        mock_message.body = json.dumps(data).encode()
+        mock_message.body = json.dumps({"id": "3001", "name": "no-hash v1", **extra}).encode()
+        mock_message.routing_key = "labels"
+        mock_batch = MagicMock()
+        mock_batch.add_message = AsyncMock()
+        persistence = MagicMock()
 
         with (
             patch("tableinator.tableinator.logger"),
-            patch("tableinator.tableinator.BATCH_MODE", True),
+            patch("tableinator.tableinator.BATCH_MODE", batch_mode),
             patch("tableinator.tableinator.batch_processor", mock_batch),
+            patch("tableinator.tableinator.connection_pool", MagicMock()),
+            patch("tableinator.tableinator.record_persistence", persistence),
         ):
-            await on_data_message(mock_message, "artists")
+            await on_data_message(mock_message, "labels")
 
-        # Should delegate to batch processor without error
-        mock_batch.add_message.assert_called_once()
+        mock_message.nack.assert_called_once_with(requeue=False)
+        mock_message.ack.assert_not_called()
+        mock_batch.add_message.assert_not_awaited()
+        persistence.assert_not_called()
 
 
 class TestMainFullRun:

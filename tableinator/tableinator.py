@@ -1985,6 +1985,15 @@ async def _process_data_message(message: AbstractIncomingMessage, data_type: str
             await message.nack(requeue=False)
             record_terminal("failed", "invalid_id")
             return
+        # The content hash gates every write. An empty one would be stored and then match the next
+        # hashless version, freezing the row, so a record without one is dead-lettered here, ahead
+        # of both the batch and non-batch paths (gm-discogs-sql-loader-q90n).
+        sha256 = data.get("sha256")
+        if not isinstance(sha256, str) or not sha256:
+            logger.error("❌ Message missing 'sha256' field", data_type=data_type, id=data["id"])
+            await message.nack(requeue=False)
+            record_terminal("failed", "missing_hash")
+            return
 
         # If batch mode is enabled, delegate to batch processor
         if BATCH_MODE and batch_processor is not None:
