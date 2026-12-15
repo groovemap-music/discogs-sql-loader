@@ -23,6 +23,7 @@ from common import WriteAdmission, normalize_record
 from common.batch import DEFAULT_MAX_WRITE_S, WRITE_CANCEL_GRACE_S, AsyncBatchEngine, BatchItemResult, BatchPolicy
 from common.delivery import DeliveryResult, FailureKind, Settlement
 from common.postgres_resilient import PostgreSQLFailureClassifier
+from psycopg import ProgrammingError
 
 from tableinator import telemetry
 from tableinator.batch_writer import BatchWriteResult, PostgreSQLBatchWriter
@@ -355,6 +356,34 @@ class PostgreSQLBatchObserver:
         self._had_dlq_nacks[data_type] = False
 
 
+# ProgrammingError SQLSTATEs that name the schema, the database or the role, never one record: a
+# missing table, column, type or schema, or a missing privilege, fails every record that reaches it.
+_SYSTEMIC_PROGRAMMING_SQLSTATES = frozenset({"42501", "42P01", "42703", "42704", "3F000", "3D000"})
+
+
+def is_record_suspect(error: BaseException) -> bool:
+    """Whether a failure the shared classifier calls transient may still be one record's own.
+
+    A ``ProgrammingError`` such as ``varchar = smallint`` (a record's value of the wrong type), and a
+    ``TypeError``, ``KeyError`` or ``AttributeError`` from the writer reading a record's fields, fail
+    the same way on every retry. They are transient to the shared classifier because a schema or code
+    defect raises them for every record alike, and dead-lettering a whole entity for that would lose
+    data. :meth:`PostgreSQLBatchSink._isolate` tells the two apart: it rejects such a record only when
+    it failed alone and a neighbour in the same flush wrote.
+    """
+    if isinstance(error, ProgrammingError):
+        return getattr(error, "sqlstate", None) not in _SYSTEMIC_PROGRAMMING_SQLSTATES
+    return isinstance(error, (TypeError, KeyError, AttributeError))
+
+
+@dataclass(frozen=True)
+class _Suspect:
+    """A record that failed alone with a record-suspect error, rejected only if a neighbour wrote."""
+
+    message: PendingMessage
+    error: Exception
+
+
 class PostgreSQLBatchSink:
     """Adapt the repository-owned PostgreSQL writer to the runtime BatchSink port."""
 
@@ -366,7 +395,7 @@ class PostgreSQLBatchSink:
         try:
             result = await self._processor._process_batch(key, list(payloads))
         except Exception as error:
-            if len(payloads) > 1 and PostgreSQLFailureClassifier()(error) is FailureKind.DETERMINISTIC:
+            if len(payloads) > 1 and self._isolatable(error):
                 return await self._isolate(key, list(payloads), error)
             self._observer.write_failed(key, error, [m.data_id for m in payloads])
             raise
@@ -376,40 +405,63 @@ class PostgreSQLBatchSink:
         self._observer.write_result(key, result)
         return [BatchItemResult(Settlement.ACK, self._outcome(message, result)) for message in payloads]
 
+    @staticmethod
+    def _isolatable(error: BaseException) -> bool:
+        return PostgreSQLFailureClassifier()(error) is FailureKind.DETERMINISTIC or is_record_suspect(error)
+
     async def _isolate(self, key: str, payloads: list[PendingMessage], error: Exception) -> list[BatchItemResult]:
-        """Narrow a deterministic batch failure to the offending record(s).
+        """Narrow a failed batch to the offending record(s).
 
         The failed transaction rolled back whole, so bisecting rewrites nothing twice.
         Healthy records are committed and acked; only the records that fail on their
-        own are rejected to the DLQ. Transient failures during isolation propagate so
-        the shared engine retries the whole batch without dead-lettering anything.
+        own are rejected to the DLQ. A record that fails alone with a deterministic
+        error is rejected outright. One that fails alone with a record-suspect error
+        (:func:`is_record_suspect`) is rejected only when a neighbour in this flush
+        wrote, which shows the schema, the role and the writer are sound; when none
+        did, its error propagates as the transient failure it may be. Transient
+        failures during isolation propagate so the shared engine retries the whole
+        batch without dead-lettering anything.
         """
+        outcomes = await self._bisect(key, payloads, error)
+        suspects = [outcome for outcome in outcomes if isinstance(outcome, _Suspect)]
+        if suspects and not any(isinstance(outcome, BatchItemResult) and outcome.settlement is Settlement.ACK for outcome in outcomes):
+            first = suspects[0].error
+            self._observer.write_failed(key, first, [m.data_id for m in payloads])
+            raise first
+        return [self._reject(key, outcome.message, outcome.error) if isinstance(outcome, _Suspect) else outcome for outcome in outcomes]
+
+    async def _bisect(self, key: str, payloads: list[PendingMessage], error: Exception) -> list[BatchItemResult | _Suspect]:
         if len(payloads) == 1:
             message = payloads[0]
-            self._observer.write_failed(key, error, [message.data_id])
-            logger.error(
-                "☠️ Record dead-lettered after deterministic PostgreSQL failure",
-                data_type=key,
-                record_id=message.data_id,
-                sqlstate=getattr(error, "sqlstate", None),
-                error_type=type(error).__name__,
-                error=str(error)[:300],
-            )
-            return [BatchItemResult(Settlement.REJECT, "poison")]
+            if PostgreSQLFailureClassifier()(error) is FailureKind.DETERMINISTIC:
+                return [self._reject(key, message, error)]
+            return [_Suspect(message, error)]
         middle = len(payloads) // 2
-        results: list[BatchItemResult] = []
+        results: list[BatchItemResult | _Suspect] = []
         for half in (payloads[:middle], payloads[middle:]):
             try:
                 outcome = await self._processor._process_batch(key, half)
             except Exception as half_error:
-                if PostgreSQLFailureClassifier()(half_error) is not FailureKind.DETERMINISTIC:
+                if not self._isolatable(half_error):
                     self._observer.write_failed(key, half_error)
                     raise
-                results.extend(await self._isolate(key, half, half_error))
+                results.extend(await self._bisect(key, half, half_error))
             else:
                 self._observer.write_result(key, outcome)
                 results.extend(BatchItemResult(Settlement.ACK, self._outcome(m, outcome)) for m in half)
         return results
+
+    def _reject(self, key: str, message: PendingMessage, error: Exception) -> BatchItemResult:
+        self._observer.write_failed(key, error, [message.data_id])
+        logger.error(
+            "☠️ Record dead-lettered after a PostgreSQL failure of its own",
+            data_type=key,
+            record_id=message.data_id,
+            sqlstate=getattr(error, "sqlstate", None),
+            error_type=type(error).__name__,
+            error=str(error)[:300],
+        )
+        return BatchItemResult(Settlement.REJECT, "poison")
 
     @staticmethod
     def _outcome(message: PendingMessage, result: BatchWriteResult) -> str:
@@ -512,6 +564,11 @@ class PostgreSQLBatchProcessor:
         if not data_id:
             logger.error("❌ Message missing 'id' field", data_type=data_type)
             return await reject("missing_id")
+        if not isinstance(data_id, str):
+            # `data_id` is a text column. A number would reach SQL as `varchar = smallint`, which the
+            # shared classifier calls transient, holding the record and every one behind it.
+            logger.error("❌ Message 'id' is not a string", data_type=data_type, id_type=type(data_id).__name__)
+            return await reject("invalid_id")
         # An envelope field, never stored in `data` (tableinator.record_version).
         dump_version = take_dump_version(data)
         try:

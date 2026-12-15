@@ -1977,6 +1977,14 @@ async def _process_data_message(message: AbstractIncomingMessage, data_type: str
             await message.nack(requeue=False)
             record_terminal("failed", "missing_id")
             return
+        # `data_id` is a text column. A number reaches SQL as `varchar = smallint`, a
+        # ProgrammingError the shared classifier calls transient, so the record would be retried
+        # as an outage instead of dead-lettered (gm-discogs-sql-loader-39ft).
+        if not isinstance(data["id"], str):
+            logger.error("❌ Message 'id' is not a string", data_type=data_type, id_type=type(data["id"]).__name__)
+            await message.nack(requeue=False)
+            record_terminal("failed", "invalid_id")
+            return
 
         # If batch mode is enabled, delegate to batch processor
         if BATCH_MODE and batch_processor is not None:

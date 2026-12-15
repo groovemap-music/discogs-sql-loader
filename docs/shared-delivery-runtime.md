@@ -96,6 +96,15 @@ purging, the dead-letter purge veto, and batch/non-batch RabbitMQ QoS. A lifecyc
 by consumers belongs in `common.delivery` or `common.batch`; this repository should then update
 its immutable runtime pin instead of growing another queue or settlement implementation.
 
+A record whose `id` is not a string is rejected to the DLQ before it is batched (`invalid_id`):
+`data_id` is a text column, and a number would reach SQL as `varchar = smallint`. The shared
+classifier calls a `ProgrammingError`, `TypeError`, `KeyError` or `AttributeError` transient,
+because a schema or code defect raises them for every record alike. One record's own values can
+raise them too, so the batch sink bisects a batch that fails with one and dead-letters a record
+that fails alone, but only when a neighbour in the same flush wrote. A flush in which no record
+wrote is retried whole, and a missing table, column, type or schema, or a missing privilege, is
+never blamed on a record.
+
 Verification commands:
 
 ```bash

@@ -7,8 +7,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from common import WriteAdmission
+from common.delivery import Settlement
 from meteorjson import dumps
-from psycopg.errors import OperationalError
+from psycopg.errors import OperationalError, UndefinedFunction
 from psycopg.types.json import Jsonb
 
 from tableinator.batch_processor import BatchConfig, PendingMessage, PostgreSQLBatchProcessor
@@ -312,6 +313,52 @@ async def test_shared_engine_isolates_poison_vetoes_purge_and_commits_healthy_ta
     assert processor.had_dlq_nacks("masters")
     row = await (await postgres_connection.execute("SELECT data->>'title' FROM masters WHERE data_id = 'healthy'")).fetchone()
     assert row == ("Good",)
+
+
+@pytest.mark.asyncio
+async def test_a_numeric_id_is_dead_lettered_and_the_master_behind_it_written(
+    postgres_connection: psycopg.AsyncConnection[Any],
+) -> None:
+    """The live run: `{"id": 4242}`, then a healthy master "6002". The number used to reach SQL as
+    `varchar = smallint`, be retried as an outage for about 25 hours, and hold "6002" behind it."""
+    processor = PostgreSQLBatchProcessor(SingleConnectionPool(postgres_connection), engine_config(batch_size=2), WriteAdmission(1))
+    bad_ack, bad_nack = AsyncMock(), AsyncMock()
+    good_ack, good_nack = AsyncMock(), AsyncMock()
+
+    assert not await processor.add_message("masters", {"id": 4242, "title": "Numeric", "sha256": "n"}, bad_ack, bad_nack)
+    assert await processor.add_message("masters", {"id": "6002", "title": "Healthy", "sha256": "h"}, good_ack, good_nack)
+    assert await processor.flush_queue("masters")
+
+    bad_nack.assert_awaited_once()
+    bad_ack.assert_not_awaited()
+    good_ack.assert_awaited_once()
+    good_nack.assert_not_awaited()
+    assert processor.had_dlq_nacks("masters")
+    assert processor.get_stats()["transient_failures"]["masters"] == 0
+    rows = await (await postgres_connection.execute("SELECT data_id, data->>'title' FROM masters ORDER BY data_id")).fetchall()
+    assert rows == [("6002", "Healthy")]
+
+
+@pytest.mark.asyncio
+async def test_a_record_real_postgres_cannot_compare_is_isolated_not_retried_as_an_outage(
+    postgres_connection: psycopg.AsyncConnection[Any],
+) -> None:
+    """The backstop, on a record that got past validation: the real writer raises UndefinedFunction
+    for it, which the shared classifier calls transient. Its neighbour writes, so it is its own."""
+    processor = PostgreSQLBatchProcessor(SingleConnectionPool(postgres_connection), engine_config(), WriteAdmission(1))
+
+    def pending(data_id: Any, title: str) -> PendingMessage:
+        return PendingMessage("masters", data_id, {"id": data_id, "title": title}, f"h-{title}", AsyncMock(), AsyncMock())
+
+    with pytest.raises(UndefinedFunction):
+        await processor._process_batch("masters", [pending(4242, "Numeric")])
+    # Inside the flush observation, as the shared engine calls the sink.
+    with processor._observer.flush("masters", 2, []):
+        results = await processor._sink.write("masters", [pending(4242, "Numeric"), pending("6002", "Healthy")])
+
+    assert [result.settlement for result in results] == [Settlement.REJECT, Settlement.ACK]
+    rows = await (await postgres_connection.execute("SELECT data_id FROM masters")).fetchall()
+    assert rows == [("6002",)]
 
 
 @pytest.mark.asyncio

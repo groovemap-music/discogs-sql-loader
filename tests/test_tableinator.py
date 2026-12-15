@@ -1716,6 +1716,35 @@ class TestOnDataMessageExtended:
         mock_message.ack.assert_not_called()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("batch_mode", [False, True])
+    @pytest.mark.parametrize("bad_id", [4242, 4242.0, True, ["4242"], {"id": "4242"}])
+    @patch("tableinator.tableinator.shutdown_requested", False)
+    async def test_a_non_string_id_is_dead_lettered_not_written(self, bad_id: object, batch_mode: bool) -> None:
+        """`{"id": 4242}` reached SQL as `varchar = smallint`, an UndefinedFunction the shared
+        classifier calls transient: the record was held and requeued for about 25 hours, and every
+        record of its type behind it waited. It is invalid input, so it goes straight to the DLQ."""
+        mock_message = AsyncMock(spec=AbstractIncomingMessage)
+        mock_message.body = json.dumps({"id": bad_id, "title": "Bad Master"}).encode()
+        mock_message.routing_key = "masters"
+        mock_batch = MagicMock()
+        mock_batch.add_message = AsyncMock()
+        persistence = MagicMock()
+
+        with (
+            patch("tableinator.tableinator.logger"),
+            patch("tableinator.tableinator.BATCH_MODE", batch_mode),
+            patch("tableinator.tableinator.batch_processor", mock_batch),
+            patch("tableinator.tableinator.connection_pool", MagicMock()),
+            patch("tableinator.tableinator.record_persistence", persistence),
+        ):
+            await on_data_message(mock_message, "masters")
+
+        mock_message.nack.assert_called_once_with(requeue=False)
+        mock_message.ack.assert_not_called()
+        mock_batch.add_message.assert_not_awaited()
+        persistence.assert_not_called()
+
+    @pytest.mark.asyncio
     @patch("tableinator.tableinator.shutdown_requested", False)
     async def test_handles_no_connection_pool(self) -> None:
         """Test handling when connection pool is not initialized."""
