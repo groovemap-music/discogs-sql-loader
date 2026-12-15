@@ -238,11 +238,27 @@ class TestSubmissionAndSettlement:
         assert processor.had_dlq_nacks("masters")
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("record", [{"id": "3001"}, {"id": "3001", "sha256": ""}, {"id": "3001", "sha256": None}, {"id": "3001", "sha256": 7}])
+    async def test_a_record_without_a_usable_hash_is_dead_lettered_before_the_engine(self, record: dict[str, object]) -> None:
+        # An empty hash was stored, then matched the next hashless version: a changed record was acked
+        # as "skipped" and its row froze at the first content.
+        processor = PostgreSQLBatchProcessor(MagicMock(), processor_config())
+        processor._process_batch = AsyncMock(return_value=result())  # type: ignore[method-assign]
+        ack, nack = AsyncMock(), AsyncMock()
+        assert not await processor.add_message("labels", dict(record), ack, nack)
+        nack.assert_awaited_once()
+        ack.assert_not_awaited()
+        processor._process_batch.assert_not_awaited()  # type: ignore[attr-defined]
+        assert processor.get_stats()["pending"]["labels"] == 0
+        assert processor._observer.outstanding_accepted()["labels"] == 0
+        assert processor.had_dlq_nacks("labels")
+
+    @pytest.mark.asyncio
     async def test_normalization_failure_is_rejected_and_vetoes_purge(self) -> None:
         processor = PostgreSQLBatchProcessor(MagicMock(), processor_config())
         nack = AsyncMock()
         with patch("tableinator.batch_processor.normalize_record", side_effect=ValueError("bad")):
-            assert not await processor.add_message("releases", {"id": "1"}, AsyncMock(), nack)
+            assert not await processor.add_message("releases", {"id": "1", "sha256": "h"}, AsyncMock(), nack)
         nack.assert_awaited_once()
         assert processor.had_dlq_nacks("releases")
 
@@ -250,7 +266,7 @@ class TestSubmissionAndSettlement:
     async def test_unknown_entity_is_rejected_without_entering_shared_engine(self) -> None:
         processor = PostgreSQLBatchProcessor(MagicMock(), processor_config())
         nack = AsyncMock()
-        assert not await processor.add_message("unknown", {"id": "1"}, AsyncMock(), nack)
+        assert not await processor.add_message("unknown", {"id": "1", "sha256": "h"}, AsyncMock(), nack)
         nack.assert_awaited_once()
         assert sum(processor.get_stats()["pending"].values()) == 0
 
@@ -264,7 +280,7 @@ class TestSubmissionAndSettlement:
         nacks = [AsyncMock() for _ in range(4)]
         with patch("tableinator.batch_processor.telemetry.record_message") as record_message:
             for data_id, ack, nack in zip(("changed", "same", "media", "identity"), acks, nacks, strict=True):
-                await processor.add_message("artists", {"id": data_id}, ack, nack)
+                await processor.add_message("artists", {"id": data_id, "sha256": "h"}, ack, nack)
 
         assert all(ack.await_count == 1 for ack in acks)
         assert all(nack.await_count == 0 for nack in nacks)
@@ -291,7 +307,7 @@ class TestSharedEngineSafety:
         ack = AsyncMock()
         nack = AsyncMock()
 
-        assert await processor.add_message("artists", {"id": "1"}, ack, nack)
+        assert await processor.add_message("artists", {"id": "1", "sha256": "h"}, ack, nack)
         first = processor.get_stats()
         assert first["pending"]["artists"] == 1
         assert first["transient_failures"]["artists"] == 1
@@ -309,7 +325,7 @@ class TestSharedEngineSafety:
         processor._process_batch = AsyncMock(side_effect=DatabaseUnavailableError("down"))  # type: ignore[method-assign]
         ack = AsyncMock()
         nack = AsyncMock()
-        await processor.add_message("artists", {"id": "1"}, ack, nack)
+        await processor.add_message("artists", {"id": "1", "sha256": "h"}, ack, nack)
 
         assert not await processor.flush_queue("artists")
         assert processor.get_stats()["pending"]["artists"] == 1
@@ -326,7 +342,7 @@ class TestSharedEngineSafety:
         ack = AsyncMock()
         nack = AsyncMock()
 
-        await processor.add_message("artists", {"id": "poison"}, ack, nack)
+        await processor.add_message("artists", {"id": "poison", "sha256": "h"}, ack, nack)
 
         assert processor._process_batch.await_count == 2  # type: ignore[attr-defined]
         ack.assert_not_awaited()
@@ -348,8 +364,8 @@ class TestSharedEngineSafety:
         processor._process_batch = blocked  # type: ignore[method-assign]
         first_ack = AsyncMock()
         second_ack = AsyncMock()
-        await processor.add_message("artists", {"id": "1"}, first_ack, AsyncMock())
-        submitting = asyncio.create_task(processor.add_message("artists", {"id": "2"}, second_ack, AsyncMock()))
+        await processor.add_message("artists", {"id": "1", "sha256": "h"}, first_ack, AsyncMock())
+        submitting = asyncio.create_task(processor.add_message("artists", {"id": "2", "sha256": "h"}, second_ack, AsyncMock()))
         await entered.wait()
         submitting.cancel()
         with suppress(asyncio.CancelledError):
@@ -378,8 +394,8 @@ class TestSharedEngineSafety:
 
         processor._process_batch = write  # type: ignore[method-assign]
         await asyncio.gather(
-            processor.add_message("artists", {"id": "1"}, AsyncMock(), AsyncMock()),
-            processor.add_message("artists", {"id": "2"}, AsyncMock(), AsyncMock()),
+            processor.add_message("artists", {"id": "1", "sha256": "h"}, AsyncMock(), AsyncMock()),
+            processor.add_message("artists", {"id": "2", "sha256": "h"}, AsyncMock(), AsyncMock()),
         )
         assert maximum == 1
 
@@ -401,7 +417,7 @@ class TestSharedEngineSafety:
             return result()
 
         processor._process_batch = write  # type: ignore[method-assign]
-        await asyncio.gather(*(processor.add_message(entity, {"id": entity}, AsyncMock(), AsyncMock()) for entity in DATA_TYPES))
+        await asyncio.gather(*(processor.add_message(entity, {"id": entity, "sha256": "h"}, AsyncMock(), AsyncMock()) for entity in DATA_TYPES))
         assert maximum == 2
 
     @pytest.mark.asyncio
@@ -464,10 +480,10 @@ class TestSharedEngineSafety:
             return result()
 
         processor._process_batch = write  # type: ignore[method-assign]
-        await processor.add_message("artists", {"id": "1"}, AsyncMock(), AsyncMock())
-        second = asyncio.create_task(processor.add_message("artists", {"id": "2"}, AsyncMock(), AsyncMock()))
+        await processor.add_message("artists", {"id": "1", "sha256": "h"}, AsyncMock(), AsyncMock())
+        second = asyncio.create_task(processor.add_message("artists", {"id": "2", "sha256": "h"}, AsyncMock(), AsyncMock()))
         await entered.wait()
-        third = asyncio.create_task(processor.add_message("labels", {"id": "3"}, AsyncMock(), AsyncMock()))
+        third = asyncio.create_task(processor.add_message("labels", {"id": "3", "sha256": "h"}, AsyncMock(), AsyncMock()))
         await asyncio.sleep(0)
         assert not third.done()
         release.set()
@@ -481,7 +497,7 @@ class TestSharedEngineSafety:
         processor._process_batch = AsyncMock(return_value=result())  # type: ignore[method-assign]
         ack = AsyncMock()
         with patch("tableinator.batch_processor.telemetry.record_batch_size", side_effect=RuntimeError("otel down")):
-            await processor.add_message("artists", {"id": "1"}, ack, AsyncMock())
+            await processor.add_message("artists", {"id": "1", "sha256": "h"}, ack, AsyncMock())
         ack.assert_awaited_once()
 
     @pytest.mark.asyncio
@@ -489,7 +505,7 @@ class TestSharedEngineSafety:
         processor = PostgreSQLBatchProcessor(MagicMock(), processor_config(batch_size=2))
         processor._process_batch = AsyncMock(return_value=result())  # type: ignore[method-assign]
         ack = AsyncMock()
-        await processor.add_message("artists", {"id": "1"}, ack, AsyncMock())
+        await processor.add_message("artists", {"id": "1", "sha256": "h"}, ack, AsyncMock())
         processor.shutdown()
         assert await processor.flush_all()
         ack.assert_awaited_once()
@@ -506,7 +522,7 @@ class TestHeldDeliveryRequeue:
         acks = {i: AsyncMock() for i in ("a", "b")}
         nacks = {i: AsyncMock() for i in acks}
         for i in acks:
-            await processor.add_message("artists", {"id": i}, acks[i], nacks[i])
+            await processor.add_message("artists", {"id": i, "sha256": "h"}, acks[i], nacks[i])
         assert await processor.flush_queue("artists")
         assert all(acks[i].await_count == 1 for i in acks)
         assert all(nacks[i].await_count == 0 for i in nacks)
@@ -517,7 +533,7 @@ class TestHeldDeliveryRequeue:
         processor = PostgreSQLBatchProcessor(MagicMock(), processor_config(batch_size=10, max_hold_s=0.05))
         processor._process_batch = AsyncMock(side_effect=OperationalError("server closed the connection"))  # type: ignore[method-assign]
         ack, nack, requeue = AsyncMock(), AsyncMock(), AsyncMock()
-        assert await processor.add_message("artists", {"id": "held"}, ack, nack, requeue_callback=requeue)
+        assert await processor.add_message("artists", {"id": "held", "sha256": "h"}, ack, nack, requeue_callback=requeue)
 
         assert not await processor.flush_queue("artists")  # transient backoff: the delivery is held
         assert processor.get_stats()["pending"]["artists"] == 1
@@ -540,7 +556,7 @@ class TestHeldDeliveryRequeue:
             processor._observer.settled(entity=key, result=result, duration_s=0.0, span=None)
 
         with patch.object(processor._engine, "submit", returned_while_waiting):
-            assert await processor.add_message("artists", {"id": "waiter"}, AsyncMock(), AsyncMock(), requeue_callback=AsyncMock())
+            assert await processor.add_message("artists", {"id": "waiter", "sha256": "h"}, AsyncMock(), AsyncMock(), requeue_callback=AsyncMock())
 
         assert processor._observer.outstanding_accepted()["artists"] == 0
 
@@ -548,8 +564,10 @@ class TestHeldDeliveryRequeue:
     async def test_a_cancelled_handler_withdraws_what_it_was_accepted_for(self) -> None:
         """The engine never took it, so no settlement would clear the entry and health would stall."""
         processor = PostgreSQLBatchProcessor(MagicMock(), processor_config(batch_size=10, max_pending=1, max_hold_s=30.0))
-        assert await processor.add_message("artists", {"id": "held"}, AsyncMock(), AsyncMock(), requeue_callback=AsyncMock())
-        waiter = asyncio.create_task(processor.add_message("artists", {"id": "waiter"}, AsyncMock(), AsyncMock(), requeue_callback=AsyncMock()))
+        assert await processor.add_message("artists", {"id": "held", "sha256": "h"}, AsyncMock(), AsyncMock(), requeue_callback=AsyncMock())
+        waiter = asyncio.create_task(
+            processor.add_message("artists", {"id": "waiter", "sha256": "h"}, AsyncMock(), AsyncMock(), requeue_callback=AsyncMock())
+        )
         await asyncio.sleep(0)
         assert processor._observer.outstanding_accepted()["artists"] == 2
 
@@ -583,7 +601,7 @@ class TestPoisonIsolation:
         nacks = {i: AsyncMock() for i in acks}
         with patch("tableinator.batch_processor.logger") as log:
             for i in acks:
-                await processor.add_message("artists", {"id": i}, acks[i], nacks[i])
+                await processor.add_message("artists", {"id": i, "sha256": "h"}, acks[i], nacks[i])
 
         assert sorted(committed) == ["a", "b", "c", "d"]
         assert all(acks[i].await_count == 1 for i in ("a", "b", "c", "d"))
@@ -610,7 +628,7 @@ class TestPoisonIsolation:
         processor._process_batch = AsyncMock(side_effect=write)  # type: ignore[method-assign]
         acks = [AsyncMock() for _ in range(4)]
         for i, ack in zip(("bad", "a", "b", "c"), acks, strict=True):
-            await processor.add_message("artists", {"id": i}, ack, AsyncMock())
+            await processor.add_message("artists", {"id": i, "sha256": "h"}, ack, AsyncMock())
         await processor.flush_queue("artists")
         assert [a.await_count for a in acks] == [0, 1, 1, 1]
 
@@ -629,8 +647,8 @@ class TestPoisonIsolation:
 
         processor._process_batch = AsyncMock(side_effect=write)  # type: ignore[method-assign]
         ack, nack = AsyncMock(), AsyncMock()
-        await processor.add_message("artists", {"id": "1"}, ack, nack)
-        await processor.add_message("artists", {"id": "2"}, AsyncMock(), AsyncMock())
+        await processor.add_message("artists", {"id": "1", "sha256": "h"}, ack, nack)
+        await processor.add_message("artists", {"id": "2", "sha256": "h"}, AsyncMock(), AsyncMock())
         nack.assert_not_awaited()
         assert processor.get_stats()["pending"]["artists"] == 2
         assert processor.get_stats()["transient_failures"]["artists"] == 1
@@ -640,7 +658,7 @@ class TestPoisonIsolation:
         processor = PostgreSQLBatchProcessor(MagicMock(), processor_config(batch_size=1))
         processor._process_batch = AsyncMock(side_effect=[AdminShutdown("down"), result()])  # type: ignore[method-assign]
         ack, nack = AsyncMock(), AsyncMock()
-        await processor.add_message("artists", {"id": "1"}, ack, nack)
+        await processor.add_message("artists", {"id": "1", "sha256": "h"}, ack, nack)
         nack.assert_not_awaited()
         assert await processor.flush_queue("artists")
         ack.assert_awaited_once()
@@ -651,7 +669,7 @@ class TestPoisonIsolation:
         processor._process_batch = AsyncMock(side_effect=ProgramLimitExceeded("index row size 2888 exceeds btree"))  # type: ignore[method-assign]
         ack, nack = AsyncMock(), AsyncMock()
         with patch("tableinator.batch_processor.logger") as log:
-            await processor.add_message("releases", {"id": "r-1"}, ack, nack)
+            await processor.add_message("releases", {"id": "r-1", "sha256": "h"}, ack, nack)
         assert processor._process_batch.await_count == 3  # type: ignore[attr-defined]
         nack.assert_awaited_once()
         ack.assert_not_awaited()
@@ -709,7 +727,7 @@ class TestRecordSuspectIsolation:
         nacks = {i: AsyncMock() for i in acks}
         with patch("tableinator.batch_processor.logger") as log:
             for i in acks:
-                await processor.add_message("masters", {"id": i}, acks[i], nacks[i])
+                await processor.add_message("masters", {"id": i, "sha256": "h"}, acks[i], nacks[i])
 
         assert committed == ["6002"]
         acks["6002"].assert_awaited_once()
@@ -741,7 +759,7 @@ class TestRecordSuspectIsolation:
         nacks = {i: AsyncMock() for i in acks}
         with patch("tableinator.batch_processor.logger"):
             for i in acks:
-                await processor.add_message("releases", {"id": i}, acks[i], nacks[i])
+                await processor.add_message("releases", {"id": i, "sha256": "h"}, acks[i], nacks[i])
 
         assert sorted(committed) == ["a", "b", "c", "d"]
         assert [acks[i].await_count for i in acks] == [1, 1, 0, 1, 1]
@@ -755,7 +773,7 @@ class TestRecordSuspectIsolation:
         processor._process_batch = AsyncMock(side_effect=_undefined_function())  # type: ignore[method-assign]
         nacks = [AsyncMock() for _ in range(3)]
         for i, nack in zip(("1", "2", "3"), nacks, strict=True):
-            await processor.add_message("masters", {"id": i}, AsyncMock(), nack)
+            await processor.add_message("masters", {"id": i, "sha256": "h"}, AsyncMock(), nack)
         assert all(nack.await_count == 0 for nack in nacks)
         assert not processor.had_dlq_nacks("masters")
         stats = processor.get_stats()
@@ -777,14 +795,14 @@ class TestRecordSuspectIsolation:
 
         processor._process_batch = AsyncMock(side_effect=write)  # type: ignore[method-assign]
         bad_ack, bad_nack = AsyncMock(), AsyncMock()
-        await processor.add_message("masters", {"id": "bad"}, bad_ack, bad_nack)
+        await processor.add_message("masters", {"id": "bad", "sha256": "h"}, bad_ack, bad_nack)
         assert not await processor.flush_queue("masters")
         bad_nack.assert_not_awaited()
         assert processor.get_stats()["transient_failures"]["masters"] == 1
 
         good_ack = AsyncMock()
         await asyncio.sleep(0.01)
-        await processor.add_message("masters", {"id": "6002"}, good_ack, AsyncMock())
+        await processor.add_message("masters", {"id": "6002", "sha256": "h"}, good_ack, AsyncMock())
         assert await processor.flush_queue("masters")
         good_ack.assert_awaited_once()
         bad_nack.assert_awaited_once()
@@ -809,7 +827,7 @@ class TestRecordSuspectIsolation:
         processor._process_batch = AsyncMock(side_effect=write)  # type: ignore[method-assign]
         nacks = {i: AsyncMock() for i in ("changed", "unchanged")}
         for i in nacks:
-            await processor.add_message("masters", {"id": i}, AsyncMock(), nacks[i])
+            await processor.add_message("masters", {"id": i, "sha256": "h"}, AsyncMock(), nacks[i])
         assert all(nack.await_count == 0 for nack in nacks.values())
         assert processor.get_stats()["pending"]["masters"] == 2
         assert processor.get_stats()["transient_failures"]["masters"] == 1
@@ -820,7 +838,7 @@ class TestRecordSuspectIsolation:
         processor._process_batch = AsyncMock(side_effect=[_undefined_function(), result(), AdminShutdown("down")])  # type: ignore[method-assign]
         nacks = {i: AsyncMock() for i in ("6002", "bad")}
         for i in nacks:
-            await processor.add_message("masters", {"id": i}, AsyncMock(), nacks[i])
+            await processor.add_message("masters", {"id": i, "sha256": "h"}, AsyncMock(), nacks[i])
         assert all(nack.await_count == 0 for nack in nacks.values())
         assert processor.get_stats()["pending"]["masters"] == 2
         assert processor.get_stats()["transient_failures"]["masters"] == 1

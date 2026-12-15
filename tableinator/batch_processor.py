@@ -569,6 +569,12 @@ class PostgreSQLBatchProcessor:
             # shared classifier calls transient, holding the record and every one behind it.
             logger.error("❌ Message 'id' is not a string", data_type=data_type, id_type=type(data_id).__name__)
             return await reject("invalid_id")
+        sha256 = data.get("sha256")
+        if not isinstance(sha256, str) or not sha256:
+            # The hash is the change gate: an empty one would be stored and then match the next
+            # hashless version, so a changed record would be acked as unchanged and its row frozen.
+            logger.error("❌ Message missing 'sha256' field", data_type=data_type, id=data_id)
+            return await reject("missing_hash")
         # An envelope field, never stored in `data` (tableinator.record_version).
         dump_version = take_dump_version(data)
         try:
@@ -581,7 +587,7 @@ class PostgreSQLBatchProcessor:
             data_type=data_type,
             data_id=data_id,
             data=normalized_data,
-            sha256=data.get("sha256", ""),
+            sha256=sha256,
             dump_version=dump_version,
             ack_callback=ack_callback,
             nack_callback=nack_callback,

@@ -402,7 +402,7 @@ class PostgreSQLRecordPersistence:
                     raise RuntimeError(f"resolve_aliases returned no native id for {data_type}: {data_id}")
                 gm_item_id = native_ids[ref]
 
-                sha256 = data.get("sha256", "")
+                sha256: str = data["sha256"]
                 guarded = self.version_guard
                 params: tuple[Any, ...] = (data_id, sha256, data_id, Jsonb(data))
                 if data_type == "releases":
