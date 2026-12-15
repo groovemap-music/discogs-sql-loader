@@ -12,7 +12,19 @@ import pytest
 from common.batch import AsyncBatchEngine
 from common.db_resilience import DatabaseUnavailableError
 from common.delivery import DeliveryResult, FailureKind, Settlement
-from psycopg.errors import AdminShutdown, ConnectionFailure, DataError, InterfaceError, OperationalError, ProgramLimitExceeded, SerializationFailure
+from psycopg.errors import (
+    AdminShutdown,
+    ConnectionFailure,
+    DataError,
+    InsufficientPrivilege,
+    InterfaceError,
+    OperationalError,
+    ProgramLimitExceeded,
+    SerializationFailure,
+    UndefinedColumn,
+    UndefinedFunction,
+    UndefinedTable,
+)
 
 from tableinator.batch_processor import (
     DATA_TYPES,
@@ -24,6 +36,7 @@ from tableinator.batch_processor import (
     PostgreSQLBatchSink,
     PostgreSQLFailureClassifier,
     _CallbackDelivery,
+    is_record_suspect,
 )
 
 
@@ -207,6 +220,22 @@ class TestSubmissionAndSettlement:
         assert processor.had_dlq_nacks("artists")
         processor.reset_dlq_nacks("artists")
         assert not processor.had_dlq_nacks("artists")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad_id", [4242, 4242.0, True, ["4242"], {"id": "4242"}])
+    async def test_a_non_string_id_is_rejected_before_the_engine_and_vetoes_purge(self, bad_id: object) -> None:
+        # A number reached SQL as `varchar = smallint`: an UndefinedFunction the shared classifier
+        # calls transient, which held the record and every master behind it for about 25 hours.
+        processor = PostgreSQLBatchProcessor(MagicMock(), processor_config())
+        processor._process_batch = AsyncMock(return_value=result())  # type: ignore[method-assign]
+        ack, nack = AsyncMock(), AsyncMock()
+        assert not await processor.add_message("masters", {"id": bad_id}, ack, nack)
+        nack.assert_awaited_once()
+        ack.assert_not_awaited()
+        processor._process_batch.assert_not_awaited()  # type: ignore[attr-defined]
+        assert processor.get_stats()["pending"]["masters"] == 0
+        assert processor._observer.outstanding_accepted()["masters"] == 0
+        assert processor.had_dlq_nacks("masters")
 
     @pytest.mark.asyncio
     async def test_normalization_failure_is_rejected_and_vetoes_purge(self) -> None:
@@ -630,6 +659,171 @@ class TestPoisonIsolation:
         assert final.kwargs["data_type"] == "releases"
         assert final.kwargs["record_ids"] == ["r-1"]
         assert final.kwargs["sqlstate"] == "54000"
+
+
+def _undefined_function() -> UndefinedFunction:
+    return UndefinedFunction("operator does not exist: character varying = smallint")
+
+
+class TestRecordSuspectIsolation:
+    """A ProgrammingError or a writer TypeError/KeyError/AttributeError is transient to the shared
+    classifier, so it was never isolated: one bad record held its whole entity for about 25 hours."""
+
+    @pytest.mark.parametrize(
+        "error",
+        [_undefined_function(), TypeError("unsupported operand"), KeyError("title"), AttributeError("'int' object has no attribute 'get'")],
+    )
+    def test_record_shaped_failures_are_suspect_but_still_transient(self, error: BaseException) -> None:
+        assert is_record_suspect(error)
+        assert PostgreSQLFailureClassifier()(error) is FailureKind.TRANSIENT
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            UndefinedTable('relation "masters" does not exist'),
+            UndefinedColumn('column "gm_item_id" does not exist'),
+            InsufficientPrivilege("permission denied for table masters"),
+            AdminShutdown("terminating connection due to administrator command"),
+            ConnectionFailure("connection lost"),
+            DatabaseUnavailableError("down"),
+        ],
+    )
+    def test_schema_privilege_and_connection_failures_are_not_suspect(self, error: BaseException) -> None:
+        assert not is_record_suspect(error)
+
+    @pytest.mark.asyncio
+    async def test_a_record_failing_alone_is_dead_lettered_and_its_neighbour_written(self) -> None:
+        # The live scenario: a master whose id SQL cannot compare, then a healthy master "6002".
+        # The writer is called directly here, so the id reaches it unvalidated, as any other record-shaped value would.
+        processor = PostgreSQLBatchProcessor(MagicMock(), processor_config(batch_size=2))
+        committed: list[str] = []
+
+        async def write(_key: str, batch: list[PendingMessage]) -> BatchWriteResult:
+            if any(m.data_id == "bad" for m in batch):
+                raise _undefined_function()
+            committed.extend(m.data_id for m in batch)
+            return result()
+
+        processor._process_batch = AsyncMock(side_effect=write)  # type: ignore[method-assign]
+        acks = {i: AsyncMock() for i in ("bad", "6002")}
+        nacks = {i: AsyncMock() for i in acks}
+        with patch("tableinator.batch_processor.logger") as log:
+            for i in acks:
+                await processor.add_message("masters", {"id": i}, acks[i], nacks[i])
+
+        assert committed == ["6002"]
+        acks["6002"].assert_awaited_once()
+        nacks["6002"].assert_not_awaited()
+        nacks["bad"].assert_awaited_once()
+        acks["bad"].assert_not_awaited()
+        assert processor.had_dlq_nacks("masters")
+        stats = processor.get_stats()
+        assert stats["pending"]["masters"] == 0
+        assert stats["transient_failures"]["masters"] == 0
+        assert not any("deferred for retry" in c.args[0] for c in log.warning.call_args_list)
+        dlq = [c for c in log.error.call_args_list if "dead-lettered" in c.args[0]]
+        assert [(c.kwargs["record_id"], c.kwargs["sqlstate"], c.kwargs["error_type"]) for c in dlq] == [("bad", "42883", "UndefinedFunction")]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("error", [TypeError("bad shape"), KeyError("title"), AttributeError("no get")])
+    async def test_a_writer_error_on_one_record_is_dead_lettered_and_the_rest_commit(self, error: Exception) -> None:
+        processor = PostgreSQLBatchProcessor(MagicMock(), processor_config(batch_size=5))
+        committed: list[str] = []
+
+        async def write(_key: str, batch: list[PendingMessage]) -> BatchWriteResult:
+            if any(m.data_id == "bad" for m in batch):
+                raise error
+            committed.extend(m.data_id for m in batch)
+            return result()
+
+        processor._process_batch = AsyncMock(side_effect=write)  # type: ignore[method-assign]
+        acks = {i: AsyncMock() for i in ("a", "b", "bad", "c", "d")}
+        nacks = {i: AsyncMock() for i in acks}
+        with patch("tableinator.batch_processor.logger"):
+            for i in acks:
+                await processor.add_message("releases", {"id": i}, acks[i], nacks[i])
+
+        assert sorted(committed) == ["a", "b", "c", "d"]
+        assert [acks[i].await_count for i in acks] == [1, 1, 0, 1, 1]
+        assert [nacks[i].await_count for i in nacks] == [0, 0, 1, 0, 0]
+
+    @pytest.mark.asyncio
+    async def test_when_no_record_writes_the_failure_is_retried_not_dead_lettered(self) -> None:
+        # A defect that fails every record alike leaves no neighbour that wrote: nothing shows the
+        # failure is a record's own, so the whole batch is retried as the outage it may be.
+        processor = PostgreSQLBatchProcessor(MagicMock(), processor_config(batch_size=3))
+        processor._process_batch = AsyncMock(side_effect=_undefined_function())  # type: ignore[method-assign]
+        nacks = [AsyncMock() for _ in range(3)]
+        for i, nack in zip(("1", "2", "3"), nacks, strict=True):
+            await processor.add_message("masters", {"id": i}, AsyncMock(), nack)
+        assert all(nack.await_count == 0 for nack in nacks)
+        assert not processor.had_dlq_nacks("masters")
+        stats = processor.get_stats()
+        assert stats["pending"]["masters"] == 3
+        assert stats["transient_failures"]["masters"] == 1
+        assert stats["consecutive_failures"]["masters"] == 0
+
+    @pytest.mark.asyncio
+    async def test_a_lone_suspect_record_is_retried_until_a_neighbour_shows_it_is_its_own(self) -> None:
+        # Alone, nothing tells its failure from an outage. A retried batch takes what has arrived
+        # since (the engine never shrinks a batch below min_batch_size), and once a neighbour
+        # writes beside it the record is shown to be at fault.
+        processor = PostgreSQLBatchProcessor(MagicMock(), processor_config(batch_size=2, min_batch_size=2, max_flush_retries=1))
+
+        async def write(_key: str, batch: list[PendingMessage]) -> BatchWriteResult:
+            if any(m.data_id == "bad" for m in batch):
+                raise _undefined_function()
+            return result()
+
+        processor._process_batch = AsyncMock(side_effect=write)  # type: ignore[method-assign]
+        bad_ack, bad_nack = AsyncMock(), AsyncMock()
+        await processor.add_message("masters", {"id": "bad"}, bad_ack, bad_nack)
+        assert not await processor.flush_queue("masters")
+        bad_nack.assert_not_awaited()
+        assert processor.get_stats()["transient_failures"]["masters"] == 1
+
+        good_ack = AsyncMock()
+        await asyncio.sleep(0.01)
+        await processor.add_message("masters", {"id": "6002"}, good_ack, AsyncMock())
+        assert await processor.flush_queue("masters")
+        good_ack.assert_awaited_once()
+        bad_nack.assert_awaited_once()
+        bad_ack.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "error",
+        [UndefinedTable('relation "graph_edges" does not exist'), InsufficientPrivilege("permission denied"), UndefinedColumn("no column")],
+    )
+    async def test_a_schema_failure_on_some_records_is_retried_not_dead_lettered(self, error: Exception) -> None:
+        # A table or column the deployed schema lacks fails only the records whose writes reach it
+        # (a changed document reaches the graph tables, an unchanged one does not). Neighbours
+        # writing does not make that the records' fault.
+        processor = PostgreSQLBatchProcessor(MagicMock(), processor_config(batch_size=2))
+
+        async def write(_key: str, batch: list[PendingMessage]) -> BatchWriteResult:
+            if any(m.data_id == "changed" for m in batch):
+                raise error
+            return result()
+
+        processor._process_batch = AsyncMock(side_effect=write)  # type: ignore[method-assign]
+        nacks = {i: AsyncMock() for i in ("changed", "unchanged")}
+        for i in nacks:
+            await processor.add_message("masters", {"id": i}, AsyncMock(), nacks[i])
+        assert all(nack.await_count == 0 for nack in nacks.values())
+        assert processor.get_stats()["pending"]["masters"] == 2
+        assert processor.get_stats()["transient_failures"]["masters"] == 1
+
+    @pytest.mark.asyncio
+    async def test_a_connection_failure_while_isolating_a_suspect_is_retried_not_dead_lettered(self) -> None:
+        processor = PostgreSQLBatchProcessor(MagicMock(), processor_config(batch_size=2))
+        processor._process_batch = AsyncMock(side_effect=[_undefined_function(), result(), AdminShutdown("down")])  # type: ignore[method-assign]
+        nacks = {i: AsyncMock() for i in ("6002", "bad")}
+        for i in nacks:
+            await processor.add_message("masters", {"id": i}, AsyncMock(), nacks[i])
+        assert all(nack.await_count == 0 for nack in nacks.values())
+        assert processor.get_stats()["pending"]["masters"] == 2
+        assert processor.get_stats()["transient_failures"]["masters"] == 1
 
 
 def test_a_rejection_outside_a_flush_still_vetoes_the_purge() -> None:
