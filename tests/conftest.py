@@ -374,3 +374,19 @@ def broker_holds_no_dead_letters(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(service, "purge_was_vetoed", not_vetoed)
     monkeypatch.setattr(service, "record_purge_veto", recorded)
     monkeypatch.setattr(service, "consecutive_purge_vetoes", no_vetoes)
+
+
+@pytest.fixture(autouse=True)
+def no_terminal_retry_carries_over(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Give every test its own terminal-retry state, so one test's paused type cannot gate another's."""
+    import tableinator.tableinator as service
+
+    tasks: dict[str, asyncio.Task[None]] = {}
+    monkeypatch.setattr(service, "terminal_retry_attempts", {})
+    monkeypatch.setattr(service, "terminal_retry_resume_at", {})
+    monkeypatch.setattr(service, "terminal_retry_health", {})
+    monkeypatch.setattr(service, "terminal_retry_tasks", tasks)
+    yield
+    for task in tasks.values():
+        with contextlib.suppress(RuntimeError):
+            task.cancel()

@@ -95,6 +95,8 @@ preferred for deployed containers.
 | `HEALTH_PORT` | `8002` | Health server port; `8002` is the role port, the one fixed health port shared by every SQL loader. An invalid value (non-numeric or outside `1`-`65535`) fails startup with a configuration error instead of falling back |
 | `STARTUP_DELAY` | `5` seconds | Delay before dependency initialization |
 | `PURGE_MAX_DELETE_FRACTION` | `0.90` | Refuse cleanup at or above this fraction |
+| `TERMINAL_RETRY_BASE_S` | `5` seconds | First wait before a type whose `extraction_complete` failed to purge or refresh is resubscribed; it doubles per consecutive failure |
+| `TERMINAL_RETRY_MAX_S` | `300` seconds | Longest such wait |
 
 ### Reload seen lists
 
@@ -154,6 +156,17 @@ aio-pika's `RobustChannel` answers from a cache for a queue it already knows.
 An `extraction_complete` delivery flushes all pending data before guarded stale-row
 cleanup. Cleanup is skipped when a message for that entity is in its dead-letter queue or
 when the deletion would meet or exceed `PURGE_MAX_DELETE_FRACTION` of a non-empty table.
+
+A marker whose purge inputs cannot be parsed (a `started_at` that is not an ISO 8601 string, a
+`record_counts` that is not an object, or a count for the type that is not a non-negative
+integer) is refused to the type's DLQ and recorded in `derived_relation_refresh_last_refused`,
+because every redelivery would fail the same way. A missing `started_at` still only skips the
+purge. Any other failure of the purge, of recording its veto, or of the inline derived-relation
+refresh cancels that one type's consumer, waits for the broker's cancel-ok, and only then
+requeues the marker. The type resubscribes after `TERMINAL_RETRY_BASE_S`, doubling per
+consecutive failure up to `TERMINAL_RETRY_MAX_S`; the other types keep consuming. A nack does not
+spend `x-delivery-limit`, so without the pause the marker would come straight back and fail again,
+thousands of times a second, forever.
 
 The veto reads three sources, so it survives a restart and covers dead letters the broker made
 itself: this run's rejections in memory, the depth of the entity's `.dlq` on the broker, and
@@ -351,6 +364,14 @@ belongs to the separate `deployment` repository.
   RabbitMQ log for the cause.
 - Terminal delivery is requeued: the pending batch did not commit; inspect PostgreSQL
   availability before retrying.
+- `terminal_retry` lists a type, and `/health` is `unhealthy`: that type's `extraction_complete`
+  failed at `stage` (`purge` or `refresh`) with `error_type`, `attempts` times in a row. Its
+  consumer is paused and resubscribes at `retry_at`. Read the PostgreSQL side of the logged
+  failure; the entry clears when the marker settles.
+- `Refusing an extraction_complete that cannot be parsed`: the producer published a marker the
+  purge cannot read. It is in the type's DLQ, and `derived_relation_refresh_last_refused.reason`
+  says which field. While it is there it vetoes that type's next purge, like any dead letter: fix
+  the producer, then clear it.
 - Durable terminal delivery is requeued: consumers are paused first, so the queued
   message cannot hot-loop. A nack does not spend `x-delivery-limit`, so nothing else would stop
   it. Inspect the schema probe,

@@ -70,12 +70,36 @@ def _record_upsert(data_type: str, *, versioned: bool) -> sql.Composed:
     ).format(table=sql.Identifier(data_type), condition=condition)
 
 
-def _parse_started_at(started_at: str) -> datetime:
+def parse_started_at(started_at: str) -> datetime:
     """Return the extraction's start as an aware datetime; a naive stamp is UTC."""
     started_at_dt = datetime.fromisoformat(started_at)
     if started_at_dt.tzinfo is None:
         started_at_dt = started_at_dt.replace(tzinfo=UTC)
     return started_at_dt
+
+
+def purge_input_defect(data: dict[str, Any], data_type: str) -> str | None:
+    """Return why an `extraction_complete` cannot feed this type's purge, or None if it can.
+
+    Each reason is a property of the message itself, so no redelivery can cure it: the caller
+    refuses the marker to the dead-letter queue rather than requeueing it. A missing
+    `started_at` is not a defect; the purge already skips itself for that (`purge_stale_rows`).
+    """
+    started_at = data.get("started_at")
+    if started_at not in (None, ""):
+        if not isinstance(started_at, str):
+            return "extraction_complete started_at is not a string"
+        try:
+            parse_started_at(started_at)
+        except ValueError:
+            return "extraction_complete started_at is not an ISO 8601 timestamp"
+    record_counts = data.get("record_counts", {})
+    if not isinstance(record_counts, dict):
+        return "extraction_complete record_counts is not an object"
+    record_count = record_counts.get(data_type)
+    if record_count is not None and (isinstance(record_count, bool) or not isinstance(record_count, int) or record_count < 0):
+        return f"extraction_complete record_counts.{data_type} is not a non-negative integer"
+    return None
 
 
 class PostgreSQLRecordPersistence:
@@ -119,7 +143,7 @@ class PostgreSQLRecordPersistence:
             )
             return None
 
-        started_at_dt = _parse_started_at(started_at)
+        started_at_dt = parse_started_at(started_at)
 
         if record_count == 0:
             self.logger.warning(
@@ -332,7 +356,7 @@ class PostgreSQLRecordPersistence:
             async with self.connection_pool.connection() as conn:
                 await conn.set_autocommit(False)
                 async with conn.transaction(), conn.cursor() as cursor:
-                    await start_list(cursor, data_type, _parse_started_at(started_at), self.logger)
+                    await start_list(cursor, data_type, parse_started_at(started_at), self.logger)
         except Exception as error:
             self.logger.error("❌ Could not restart the seen list", data_type=data_type, error_type=type(error).__name__)
 
