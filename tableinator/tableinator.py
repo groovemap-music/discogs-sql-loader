@@ -4,6 +4,7 @@ import os
 import signal
 import sys
 import time
+import uuid
 from asyncio import run
 from datetime import UTC, datetime
 from pathlib import Path
@@ -657,8 +658,21 @@ async def _start_consumer(data_type: str) -> str:
         },
     )
     queues[data_type] = queue
-    consumer_tag: str = await queue.consume(make_data_handler(data_type))
-    return consumer_tag
+    # Choose the tag and record it before consuming. A delivery can be handled before consume() returns
+    # to the caller (aio-pika 10.2.6 runs the callback inside the delivery task instead of a new one), and
+    # a file_complete or extraction_complete handled in that window schedules its cancellation against
+    # whatever consumer_tags holds then: with no tag recorded, the cancel is silently never issued.
+    consumer_tag = f"ctag-{data_type}-{uuid.uuid4().hex}"
+    consumer_tags[data_type] = consumer_tag
+    try:
+        confirmed: str = await queue.consume(make_data_handler(data_type), consumer_tag=consumer_tag)
+    except BaseException:
+        if consumer_tags.get(data_type) == consumer_tag:
+            del consumer_tags[data_type]
+        raise
+    if confirmed != consumer_tag and consumer_tags.get(data_type) == consumer_tag:
+        consumer_tags[data_type] = confirmed
+    return confirmed
 
 
 async def _close_delivery_channels() -> None:
