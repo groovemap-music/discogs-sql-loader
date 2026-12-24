@@ -109,6 +109,15 @@ benchmark-poison *args:
 test-parity:
     bash scripts/test-parity.sh
 
+# README "Run it locally": apply database-schema's PostgreSQL schema to the loopback database
+# the README's exported POSTGRES_* variables name. Uses the pinned dev dependency; needs no Neo4j.
+local-schema:
+    uv run python scripts/local-stack.py schema
+
+# README "Run it locally": publish one sample artist to the running local loader's exchange.
+local-publish-sample:
+    uv run python scripts/local-stack.py publish-sample
+
 build:
     uv build --out-dir dist --clear
 
