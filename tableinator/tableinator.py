@@ -158,6 +158,29 @@ SHUTDOWN_CLOSE_RESERVE_S = 2.0
 SHUTDOWN_TELEMETRY_S = 1.5
 
 
+MAX_LOGGED_KEYS = 20
+
+
+def describe_payload(data: Any, body: bytes | str | None = None) -> dict[str, Any]:
+    """Describe a payload for a log line without echoing any of its values.
+
+    Returns the Python type, the sorted top-level keys (capped at MAX_LOGGED_KEYS, with a
+    count), the wire size in bytes and the content hash when it is a string. A release
+    payload is large and may hold anything, so the body itself never reaches the log.
+    """
+    description: dict[str, Any] = {"payload_type": type(data).__name__}
+    if body is not None:
+        description["payload_bytes"] = len(body.encode() if isinstance(body, str) else body)
+    if isinstance(data, dict):
+        keys = sorted(str(key) for key in data)
+        description["payload_keys"] = keys[:MAX_LOGGED_KEYS]
+        description["payload_key_count"] = len(keys)
+        sha256 = data.get("sha256")
+        if isinstance(sha256, str):
+            description["sha256"] = sha256[:64]
+    return description
+
+
 def parse_shutdown_grace_s(raw: str | None) -> float:
     """Return the shutdown budget in seconds from ``SHUTDOWN_GRACE_S`` (default 8); reject nonsense."""
     if raw is None or not raw.strip():
@@ -2116,7 +2139,11 @@ async def _process_data_message(message: AbstractIncomingMessage, data_type: str
         # before dead-lettering — while `"id": ""` silently wrote a junk row keyed on the
         # empty string and acked it as success.
         if not data.get("id"):
-            logger.error("❌ Message missing 'id' field", data=data)
+            logger.error(
+                "❌ Message missing 'id' field",
+                data_type=data_type,
+                **describe_payload(data, message.body),
+            )
             await message.nack(requeue=False)
             record_terminal("failed", "missing_id")
             return
@@ -2198,7 +2225,13 @@ async def _process_data_message(message: AbstractIncomingMessage, data_type: str
             logger.debug("🔄 Processing record", data_type=data_type[:-1], data_id=data_id)
 
     except Exception as e:
-        logger.error("❌ Failed to parse message", error=str(e))
+        # The decoder's message can quote the offending bytes, so log the class and size only.
+        logger.error(
+            "❌ Failed to parse message",
+            data_type=data_type,
+            error_type=type(e).__name__,
+            payload_bytes=len(message.body),
+        )
         await message.nack(requeue=False)
         record_terminal("failed", telemetry.error_type_of(e))
         return
