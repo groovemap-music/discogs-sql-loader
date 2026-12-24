@@ -50,6 +50,10 @@ DEFAULT_MAX_REQUEUES = 60
 # still settling, and a quiet queue has no old head. Health reports unhealthy within this bound of
 # the last settlement (or of the stuck delivery's arrival, if that came later).
 DEFAULT_STALL_S = 300.0
+# Consecutive retries of one type's batch, or nacks of one type's terminal marker, after which health
+# reports unhealthy. A retry loop can spin without ever tripping the stall bound above, because a
+# record that keeps being nacked and redelivered keeps "settling"; the count is the signal that holds.
+DEFAULT_RETRY_UNHEALTHY_THRESHOLD = 3
 
 
 def validate_stall_s(stall_s: float, max_hold_s: float | None) -> float:
@@ -194,6 +198,8 @@ class PostgreSQLBatchObserver:
         # held record that goes back to the broker and comes back is the same wait. Set on the first
         # REQUEUE (back-dated to when that delivery was accepted), cleared on ACK or REJECT.
         self.held_since: dict[str, float | None] = dict.fromkeys(DATA_TYPES)
+        # Consecutive in-process batch retries per type, reset when any record of the type is acked or rejected.
+        self.consecutive_retries = dict.fromkeys(DATA_TYPES, 0)
         self._states: dict[str, _FlushState] = {}
         self._had_dlq_nacks = dict.fromkeys(DATA_TYPES, False)
         self.processed_counts = dict.fromkeys(DATA_TYPES, 0)
@@ -242,6 +248,8 @@ class PostgreSQLBatchObserver:
             self._states.pop(key, None)
 
     def retry(self, *, key: str, kind: FailureKind, attempt: int, delay_s: float, span: Any) -> None:
+        if key in self.consecutive_retries:
+            self.consecutive_retries[key] += 1
         state = self._states[key]
         if state.error is not None:
             telemetry.mark_span_error(span, state.error)
@@ -289,6 +297,7 @@ class PostgreSQLBatchObserver:
         else:
             self.last_settled_at[entity] = time.monotonic()
             self.held_since[entity] = None
+            self.consecutive_retries[entity] = 0
         error = state.error if state is not None else None
         if result.settlement is Settlement.ACK:
             outcome = result.outcome
@@ -700,6 +709,10 @@ class PostgreSQLBatchProcessor:
             )
             telemetry.record_batch_stall(data_type, data_type in stalled, age)
         return stalled
+
+    def consecutive_retries(self) -> dict[str, int]:
+        """Consecutive batch retries per type since a record of that type last settled; zero when none."""
+        return dict(self._observer.consecutive_retries)
 
     def had_dlq_nacks(self, data_type: str) -> bool:
         return self._observer.had_dlq_nacks(data_type)
