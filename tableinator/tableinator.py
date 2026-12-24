@@ -2124,6 +2124,87 @@ async def _handle_extraction_complete(
     await _settle_extraction_complete(message, data, data_type, record_terminal, purge, refresh)
 
 
+async def _handle_file_complete(
+    message: AbstractIncomingMessage,
+    data: dict[str, Any],
+    data_type: str,
+    record_terminal: TerminalRecorder,
+) -> None:
+    """Settle a ``file_complete`` marker: drain this type's batches, mark it done, then ack (or requeue)."""
+    total_processed = data.get("total_processed", 0)
+    logger.info(f"✅ File processing complete for {data_type}! Total records processed: {total_processed}")
+
+    # Flush remaining batches for this data type before cancellation
+    if batch_processor is not None and not await batch_processor.flush_queue(data_type):
+        # The drain gave up with rows still pending (typically a database
+        # outage). Marking the file complete here would cancel the
+        # consumer and let purge_stale_rows delete the very rows those
+        # pending messages were about to refresh, while the service
+        # reports success. Requeue the marker instead — the pending
+        # records stay queued and periodic_flush retries them.
+        logger.error(
+            "❌ Flush incomplete — requeueing file_complete instead of marking the file done",
+            data_type=data_type,
+        )
+        await message.nack(requeue=True)
+        record_terminal("failed", "flush_incomplete")
+        return
+
+    # Mark complete only after flush to prevent premature idle detection
+    completed_files.add(data_type)
+
+    # Schedule consumer cancellation if enabled
+    if CONSUMER_CANCEL_DELAY > 0 and data_type in queues:
+        await schedule_consumer_cancellation(data_type, queues[data_type])
+
+    await message.ack()
+    record_terminal("processed")
+
+
+async def _validate_record(
+    message: AbstractIncomingMessage,
+    data: dict[str, Any],
+    data_type: str,
+    record_terminal: TerminalRecorder,
+) -> bool:
+    """Dead-letter a record missing a usable id or content hash; ``True`` when it may be written."""
+    # Normal message processing - require a non-empty 'id' field.
+    # Falsy (not just absent), matching every sibling site: graphinator.py's
+    # `if not record.get("id")`, both batch processors' `if not data_id`, and the
+    # brainz* consumers. Key-presence alone let `"id": null` through to an INSERT
+    # into a NOT NULL PRIMARY KEY, whose deterministic IntegrityError landed in the
+    # generic handler and was nacked with requeue=True — burning all 20 redeliveries
+    # before dead-lettering — while `"id": ""` silently wrote a junk row keyed on the
+    # empty string and acked it as success.
+    if not data.get("id"):
+        logger.error(
+            "❌ Message missing 'id' field",
+            data_type=data_type,
+            **describe_payload(data, message.body),
+        )
+        await message.nack(requeue=False)
+        record_terminal("failed", "missing_id")
+        return False
+    # `data_id` is a text column. A number reaches SQL as `varchar = smallint`, a
+    # ProgrammingError the shared classifier calls transient, so the record would be retried
+    # as an outage instead of dead-lettered (gm-discogs-sql-loader-39ft).
+    if not isinstance(data["id"], str):
+        logger.error("❌ Message 'id' is not a string", data_type=data_type, id_type=type(data["id"]).__name__)
+        await message.nack(requeue=False)
+        record_terminal("failed", "invalid_id")
+        return False
+    # The content hash gates every write. An empty one would be stored and then match the next
+    # hashless version, freezing the row, so a record without one is dead-lettered here, ahead
+    # of both the batch and non-batch paths (gm-discogs-sql-loader-q90n).
+    sha256 = data.get("sha256")
+    if not isinstance(sha256, str) or not sha256:
+        logger.error("❌ Message missing 'sha256' field", data_type=data_type, id=data["id"])
+        await message.nack(requeue=False)
+        record_terminal("failed", "missing_hash")
+        return False
+    return True
+
+
 async def _process_data_message(message: AbstractIncomingMessage, data_type: str, span: Any) -> None:
     global derived_relation_refresh_last_refused
 
@@ -2166,34 +2247,7 @@ async def _process_data_message(message: AbstractIncomingMessage, data_type: str
 
         # Check if this is a file completion message
         if data.get("type") == "file_complete":
-            total_processed = data.get("total_processed", 0)
-            logger.info(f"✅ File processing complete for {data_type}! Total records processed: {total_processed}")
-
-            # Flush remaining batches for this data type before cancellation
-            if batch_processor is not None and not await batch_processor.flush_queue(data_type):
-                # The drain gave up with rows still pending (typically a database
-                # outage). Marking the file complete here would cancel the
-                # consumer and let purge_stale_rows delete the very rows those
-                # pending messages were about to refresh, while the service
-                # reports success. Requeue the marker instead — the pending
-                # records stay queued and periodic_flush retries them.
-                logger.error(
-                    "❌ Flush incomplete — requeueing file_complete instead of marking the file done",
-                    data_type=data_type,
-                )
-                await message.nack(requeue=True)
-                record_terminal("failed", "flush_incomplete")
-                return
-
-            # Mark complete only after flush to prevent premature idle detection
-            completed_files.add(data_type)
-
-            # Schedule consumer cancellation if enabled
-            if CONSUMER_CANCEL_DELAY > 0 and data_type in queues:
-                await schedule_consumer_cancellation(data_type, queues[data_type])
-
-            await message.ack()
-            record_terminal("processed")
+            await _handle_file_complete(message, data, data_type, record_terminal)
             return
 
         # Check if this is an extraction completion message
@@ -2201,39 +2255,7 @@ async def _process_data_message(message: AbstractIncomingMessage, data_type: str
             await _handle_extraction_complete(message, data, data_type, record_terminal)
             return
 
-        # Normal message processing - require a non-empty 'id' field.
-        # Falsy (not just absent), matching every sibling site: graphinator.py's
-        # `if not record.get("id")`, both batch processors' `if not data_id`, and the
-        # brainz* consumers. Key-presence alone let `"id": null` through to an INSERT
-        # into a NOT NULL PRIMARY KEY, whose deterministic IntegrityError landed in the
-        # generic handler and was nacked with requeue=True — burning all 20 redeliveries
-        # before dead-lettering — while `"id": ""` silently wrote a junk row keyed on the
-        # empty string and acked it as success.
-        if not data.get("id"):
-            logger.error(
-                "❌ Message missing 'id' field",
-                data_type=data_type,
-                **describe_payload(data, message.body),
-            )
-            await message.nack(requeue=False)
-            record_terminal("failed", "missing_id")
-            return
-        # `data_id` is a text column. A number reaches SQL as `varchar = smallint`, a
-        # ProgrammingError the shared classifier calls transient, so the record would be retried
-        # as an outage instead of dead-lettered (gm-discogs-sql-loader-39ft).
-        if not isinstance(data["id"], str):
-            logger.error("❌ Message 'id' is not a string", data_type=data_type, id_type=type(data["id"]).__name__)
-            await message.nack(requeue=False)
-            record_terminal("failed", "invalid_id")
-            return
-        # The content hash gates every write. An empty one would be stored and then match the next
-        # hashless version, freezing the row, so a record without one is dead-lettered here, ahead
-        # of both the batch and non-batch paths (gm-discogs-sql-loader-q90n).
-        sha256 = data.get("sha256")
-        if not isinstance(sha256, str) or not sha256:
-            logger.error("❌ Message missing 'sha256' field", data_type=data_type, id=data["id"])
-            await message.nack(requeue=False)
-            record_terminal("failed", "missing_hash")
+        if not await _validate_record(message, data, data_type, record_terminal):
             return
 
         # If batch mode is enabled, delegate to batch processor
