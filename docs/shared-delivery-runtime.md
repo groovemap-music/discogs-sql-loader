@@ -120,8 +120,8 @@ RabbitMQ image with a 2 s `consumer_timeout`. `test-integration` includes it, so
 
 `test-admission-integration` starts its own PostgreSQL and RabbitMQ containers, disables
 RabbitMQ channel-global QoS in the broker configuration, and exercises all four entity queues
-under concurrent load plus consumer cancel/re-subscribe. It is separate from the default,
-service-free check.
+under concurrent load plus consumer cancel/re-subscribe. It is outside the default,
+service-free check, but `test-integration` includes it, so CI runs it.
 
 The PostgreSQL lane exercises the shared-engine batch path and the `run_delivery` non-batch path
 against a disposable PostgreSQL 19 service, including outcome sets, transient recovery, poison
