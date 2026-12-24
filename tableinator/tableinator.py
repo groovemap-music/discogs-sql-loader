@@ -36,6 +36,7 @@ from tableinator.batch_processor import (
     DEFAULT_MAX_HOLD_S,
     DEFAULT_MAX_REQUEUES,
     DEFAULT_MAX_WRITE_S,
+    DEFAULT_RETRY_UNHEALTHY_THRESHOLD,
     DEFAULT_STALL_S,
     BatchConfig,
     PostgreSQLBatchProcessor,
@@ -284,6 +285,20 @@ delivery_channels: dict[str, Any] = {}
 connection_check_task: asyncio.Task[None] | None = None  # Background task for periodic queue checks
 
 
+def retry_loops() -> dict[str, dict[str, int]]:
+    """Per type, the consecutive terminal-marker nacks and batch retries that have reached the threshold."""
+    batch_retries = batch_processor.consecutive_retries() if batch_processor is not None else {}
+    loops: dict[str, dict[str, int]] = {}
+    for data_type in DATA_TYPES:
+        counts = {
+            "terminal_marker_nacks": terminal_retry_attempts.get(data_type, 0),
+            "batch_retries": batch_retries.get(data_type, 0),
+        }
+        if any(count >= RETRY_UNHEALTHY_THRESHOLD for count in counts.values()):
+            loops[data_type] = counts
+    return loops
+
+
 def get_health_data() -> dict[str, Any]:
     """Get current health data for monitoring."""
     # Determine current task based on active consumers and recent activity
@@ -329,7 +344,7 @@ def get_health_data() -> dict[str, Any]:
         is_stuck
         or bool(stalled_batches)
         or consumer_cancellation_failed
-        or bool(terminal_retry_health)
+        or bool(retry_loops())
         or (durable_refresh_active and (not durable_refresh_ready or durable_refresh_health.get("status") == "degraded"))
     ):
         status = "unhealthy"
@@ -352,6 +367,8 @@ def get_health_data() -> dict[str, Any]:
         "awaiting_extraction_complete": types_awaiting_marker(),
         # Types whose terminal marker failed to purge or refresh, and whose consumer is paused until a backed-off retry.
         "terminal_retry": {data_type: dict(state) for data_type, state in terminal_retry_health.items()},
+        # Types stuck in a retry loop (unhealthy): consecutive terminal-marker nacks and batch retries, past the threshold.
+        "retry_loops": retry_loops(),
         # A refresh that is silently not happening is the failure this field exists to surface.
         "derived_relation_refresh": ("degraded" if not durable_refresh_ready else str(durable_refresh_health.get("status", "starting")))
         if durable_refresh_active
@@ -382,6 +399,9 @@ BATCH_MAX_WRITE_S = float(os.environ.get("POSTGRES_BATCH_MAX_WRITE_S", str(DEFAU
 # Health turns unhealthy once a type's oldest delivery has waited this long with nothing settling. See
 # batch_processor.DEFAULT_STALL_S. It must stay below BATCH_MAX_HOLD_S, or a hold would never show.
 BATCH_STALL_S = float(os.environ.get("POSTGRES_BATCH_STALL_S", str(DEFAULT_STALL_S)))
+# Health turns unhealthy once a type's terminal marker has been nacked, or its batch retried, this many
+# times in a row without success. Unlike the stall bound it also catches a loop that keeps settling.
+RETRY_UNHEALTHY_THRESHOLD = max(1, int(os.environ.get("POSTGRES_HEALTH_RETRY_THRESHOLD", str(DEFAULT_RETRY_UNHEALTHY_THRESHOLD))))
 
 # Extractions in a row that may veto a type's purge before it is reported as an alert. Dumps are
 # a month apart, so one veto is a bad record to deal with and two mean stale rows are piling up.
