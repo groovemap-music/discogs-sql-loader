@@ -32,5 +32,4 @@ Additional repository governance:
 - [Release compliance](release-compliance.md)
 - [History rewrite approval gate](history-rewrite-gate.md)
 
-Private planning records are preserved exclusively in the private `planning-archive`
-repository. They are not active service documentation and must not be copied here.
+Planning records are kept in a private repository, because they are not service documentation. Do not copy them here.

@@ -1,6 +1,6 @@
 # First load: index deferral and WAL settings
 
-Bead `gm-discogs-sql-loader-ymm9`, 2026-11-04. A decision, with measurements. No production default or
+Dated 2026-11-04. A decision, with measurements. No production default or
 database-schema change follows from it.
 
 ## Decision
@@ -61,7 +61,7 @@ that is noise or an effect. Neither run shows the rate falling as the database g
   the load: a window with no indexes for readers, a crash mid-load that leaves them missing, and a rebuild that
   must be sequenced against `extraction_complete` and the derived refresh. At 60 000 releases the measured gain is no
   resolved time and a quarter less WAL; the cost is correctness risk in the one step that cannot be redone cheaply. Revisit only
-  if a measurement on lux-sized data (operator-approved) shows the rate falling as the load grows, or if WAL volume
+  if a measurement on reference-deployment-sized data (operator-approved) shows the rate falling as the load grows, or if WAL volume
   becomes the constraint. The chunk rates above are the number to watch; repeat runs (n>1) would be needed to
   trust any difference.
 
@@ -69,6 +69,6 @@ that is noise or an effect. Neither run shows the rate falling as the database g
 
 Nothing today. If the decision is revisited, the schema would need to publish which indexes are safe to
 defer (all non-unique ones, by the rule above) and a function that recreates them from the contract, so the
-loader does not carry index definitions of its own (`gm-database-schema-wclt` is the place to say so).
+loader does not carry index definitions of its own (the database-schema repository is the place to say so).
 
 No change is filed: no measured gain justifies one.

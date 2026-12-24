@@ -67,7 +67,7 @@ Neo4j projection. All of these relations are created and migrated by `database-s
 
 ## Reload seen lists
 
-database-schema's `reload_seen_lists` (gm-database-schema-uw6d) declares the `loader_seen`
+database-schema's `reload_seen_lists` declares the `loader_seen`
 schema: one unlogged, index-free list per Discogs table (`loader_seen.discogs_artists`,
 `_labels`, `_masters`, `_releases`, keyed by `data_id`), the unlogged registry
 `loader_seen.lists`, and the functions `start`, `intact`, `status`, `discogs_<type>_stale` and

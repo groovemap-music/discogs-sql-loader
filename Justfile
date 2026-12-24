@@ -10,7 +10,7 @@ setup:
     uv sync --dev --frozen
 
 # Run formatting, lint, contract and publication-hygiene checks.
-source-check: format-check lint contract-check (hygiene "--base" "origin/main")
+source-check: format-check lint contract-check docs-check (hygiene "--base" "origin/main")
 
 # Fail if any file is not formatted by ruff.
 format-check:
@@ -23,6 +23,10 @@ lint:
 # Verify the catalog-event and persistence contract pins.
 contract-check:
     uv run python scripts/check-contracts.py
+
+# Fail when README or docs/ use a private host name, tracker id or repository name.
+docs-check:
+    uv run python scripts/check_public_docs.py
 
 # CI's required publication-hygiene step, at the release this repository pins reusable-ci.yml to.
 # Run the pinned publication-hygiene check, or fetch its script with --fetch.

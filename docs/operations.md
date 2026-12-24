@@ -78,7 +78,7 @@ preferred for deployed containers.
 | `POSTGRES_BATCH_MODE` | `true` | Enable transactional batch writes |
 | `POSTGRES_BATCH_SIZE` | `100` | Records that trigger a batch flush |
 | `POSTGRES_BATCH_FLUSH_INTERVAL` | `5.0` seconds | Time that triggers a batch flush |
-| `POSTGRES_BATCH_MAX_HOLD_S` | `1500` seconds | Longest a delivery waits in the loader, counted from when it arrived, whether queued or waiting for capacity, before it is returned to RabbitMQ with `requeue=True`. Startup rejects values where hold + 2 × (`POSTGRES_BATCH_MAX_WRITE_S` + 5 s) + flush interval + `backoff_max` (30 s) reach the 1800 s lux `consumer_timeout`, which at the defaults means a hold below 1515 s. Together with `POSTGRES_BATCH_MAX_REQUEUES` this sets the outage the loader survives: 61 holds, about 25.4 hours at 1500 s. See `docs/shared-delivery-runtime.md`. |
+| `POSTGRES_BATCH_MAX_HOLD_S` | `1500` seconds | Longest a delivery waits in the loader, counted from when it arrived, whether queued or waiting for capacity, before it is returned to RabbitMQ with `requeue=True`. Startup rejects values where hold + 2 × (`POSTGRES_BATCH_MAX_WRITE_S` + 5 s) + flush interval + `backoff_max` (30 s) reach the 1800 s reference-deployment `consumer_timeout`, which at the defaults means a hold below 1515 s. Together with `POSTGRES_BATCH_MAX_REQUEUES` this sets the outage the loader survives: 61 holds, about 25.4 hours at 1500 s. See `docs/shared-delivery-runtime.md`. |
 | `POSTGRES_BATCH_MAX_WRITE_S` | `120` seconds | Longest one batch write may run before it is cancelled and counted as a transient failure, so a frozen PostgreSQL cannot outlast the hold. Keep it above the longest legitimate write. A write that runs past it is retried at half the batch size. |
 | `POSTGRES_BATCH_STALL_S` | `300` seconds | Must be positive and below `POSTGRES_BATCH_MAX_HOLD_S`; startup fails otherwise. `/health` reports `unhealthy` (the type appears under `stalled_batches`) when a data type's oldest unwritten record has waited longer than this **and** nothing of that type has been acked or rejected for as long. Only an ack or reject is progress: a record held through a PostgreSQL outage and returned to RabbitMQ keeps its wait across every requeue, so health stays `unhealthy` until a row is written. A deep queue behind slow flushes that keep settling does not trip it. Each data type consumes on its own AMQP channel, so a channel the broker closes restarts that one consumer and leaves the other three attached. Metrics: `groovemap.pipeline.batch.stalled` (1 or 0) and `groovemap.pipeline.batch.oldest_unsettled_age` (seconds) per `entity`, every 15 s, and the counter `groovemap.pipeline.batch.requeued` by `entity` and `reason` (`held_timeout`, `delivery_lost`). |
 | `POSTGRES_HEALTH_RETRY_THRESHOLD` | `3` | Consecutive failures after which `/health` reports `unhealthy` for a data type: terminal-marker (`extraction_complete`) nacks, or in-process batch retries, counted per type and reset when the marker settles or a record of that type is acked or rejected. Unlike `POSTGRES_BATCH_STALL_S` it catches a loop that keeps settling, such as a marker nacked again and again. The body's `retry_loops` names each such type with its `terminal_marker_nacks` and `batch_retries`; `terminal_retry` shows the backed-off pause. Values below 1 are treated as 1. |
@@ -203,7 +203,7 @@ or a record is rejected in every dump, and stale rows for that entity are not cl
 right to hold: it protects live rows. Read the entity's `.dlq` and find why the records fail. Fix the
 cause and replay them, or clear the DLQ if they are not wanted, as above. The next extraction then
 purges and the gauge returns to 0. A single veto followed by a clean purge does not reach the threshold.
-Until the Grafana rule lands (`gm-deployment-xnd8`), this error line is the alert, and nothing pages:
+Until the Grafana rule lands, this error line is the alert, and nothing pages:
 watch for it after each extraction.
 
 This loader requires the `purge_vetoed` column. Ship the `database-schema` release carrying it
@@ -273,7 +273,7 @@ for it, logging `Re-opened a seen list that had lost its registry row` at warnin
 `opened_at`. That stamp is the database's `now()`, so an extraction already running still finds
 the list not intact and still refuses, while every extraction that begins more than the
 15-minute clock margin later finds it intact. Before this, only the type's next
-`extraction_complete` re-opened the list. lux's December 2026 reload lost its proof that way: the
+`extraction_complete` re-opened the list. The reference deployment's December 2026 reload lost its proof that way: the
 2026-11-30 PostgreSQL 19 upgrade incident reset the registry, the MusicBrainz loader re-opened
 its lists at its next completion on 2026-12-01, and the Discogs lists stayed unregistered until
 the 2026-12-02 extraction, which had begun at 04:30Z, had finished.
