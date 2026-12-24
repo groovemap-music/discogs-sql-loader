@@ -108,10 +108,10 @@ async def test_real_consumers_bound_writes_and_recover_cancelled_delivery() -> N
     first_delivery_tasks: list[asyncio.Task[Any]] = []
 
     class TestPersistence:
-        def __init__(self, connection_pool: Any, *_args: Any) -> None:
+        def __init__(self, connection_pool: Any, *_args: Any, **_kwargs: Any) -> None:
             self.connection_pool = connection_pool
 
-        async def persist_record(self, data_type: str, data_id: str, _data: dict[str, Any]) -> str:
+        async def persist_record(self, data_type: str, data_id: str, _data: dict[str, Any], **_options: Any) -> str:
             nonlocal active_writers, peak_writers
             active_writers += 1
             peak_writers = max(peak_writers, active_writers)
