@@ -317,6 +317,22 @@ class TestSharedEngineSafety:
         nack.assert_not_awaited()
 
     @pytest.mark.asyncio
+    async def test_transient_retry_warning_names_the_cause(self) -> None:
+        processor = PostgreSQLBatchProcessor(MagicMock(), processor_config(batch_size=1))
+        error = type("InvalidAuth", (OperationalError,), {"sqlstate": "28000"})("password=hunter2 refused")
+        processor._process_batch = AsyncMock(side_effect=[error, result()])  # type: ignore[method-assign]
+
+        with patch("tableinator.batch_processor.logger") as log:
+            assert await processor.add_message("artists", {"id": "77", "sha256": "h"}, AsyncMock(), AsyncMock())
+
+        retries = [c for c in log.warning.call_args_list if "deferred for retry" in c.args[0]]
+        assert len(retries) == 1
+        fields = retries[0].kwargs
+        assert (fields["error_type"], fields["sqlstate"], fields["record_ids"]) == ("InvalidAuth", "28000", ["77"])
+        assert fields["data_type"] == "artists"
+        assert "hunter2" not in repr(fields)
+
+    @pytest.mark.asyncio
     async def test_bounded_drain_keeps_transient_messages_pending(self) -> None:
         processor = PostgreSQLBatchProcessor(
             MagicMock(),
