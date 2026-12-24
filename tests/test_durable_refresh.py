@@ -28,7 +28,8 @@ async def test_missing_declared_job_relation_fails_the_startup_probe(mock_postgr
     cursor.fetchall.return_value = []
     logger = MagicMock()
     assert not await probe_durable_schema(mock_async_pool(mock_postgres_connection), logger)
-    logger.error.assert_called_once()
+    # One line for the missing entity tables, one for the missing refresh tables.
+    assert logger.error.call_count == 2
 
 
 def _terminal(version: str | None = "20260920") -> AsyncMock:
