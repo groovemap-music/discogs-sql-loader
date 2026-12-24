@@ -41,6 +41,8 @@ REPOSITORY_EXTENSIONS = {
     "benchmark-write-path",
     "contract-check",
     "hygiene",
+    "local-publish-sample",
+    "local-schema",
     "prepare-runtime-wheel",
     "source-check",
     "test-admission-integration",

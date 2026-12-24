@@ -28,10 +28,10 @@ just setup
 just check
 ```
 
-Run the service locally with `uv run discogs-sql-loader`. PostgreSQL and RabbitMQ are
-external dependencies; use the separately versioned
-[`deployment`](https://github.com/groovemap-music/deployment) repository for the full
-stack. Build and inspect the repository-owned image with `just image`. The published
+To run the service on its own against throwaway containers, see
+[Run it locally](#run-it-locally); for the full stack use the separately versioned
+[`deployment`](https://github.com/groovemap-music/deployment) repository. Build and inspect
+the repository-owned image with `just image`. The published
 image name is `ghcr.io/groovemap-music/discogs-sql-loader`; tag releases publish it as a
 `linux/amd64` and `linux/arm64` multi-platform index.
 
@@ -59,6 +59,105 @@ disposable Neo4j — and compares, per edge label, the set of (source, target, p
 tuples the two stores hold, against a registry of the differences on record. It is the
 only lane that needs a second engine, so it is opt-in and `just test-integration`
 deselects it. See [docs/store-parity.md](docs/store-parity.md).
+
+## Run it locally
+
+`uv run discogs-sql-loader` on its own waits 5 seconds and then exits 1 with
+`Missing required environment variables`. It needs a PostgreSQL that already holds the
+`database-schema` tables and a RabbitMQ to consume from. These steps start both as throwaway
+containers, from the same pinned images the integration lanes use, then apply the schema, run
+the loader and publish one record. Run `just setup` first.
+
+1. Export the minimum variables in the shell that runs the containers and the loader. The
+   values are local placeholders for throwaway containers; never put a real credential here.
+
+   ```bash
+   export POSTGRES_HOST=127.0.0.1
+   export POSTGRES_USERNAME=groovemap
+   export POSTGRES_PASSWORD=local-placeholder
+   export POSTGRES_DATABASE=groovemap
+   export RABBITMQ_HOST=127.0.0.1
+   export RABBITMQ_USERNAME=groovemap
+   export RABBITMQ_PASSWORD=local-placeholder
+   export POSTGRES_PORT=5432
+   export RABBITMQ_PORT=5672
+   export STARTUP_DELAY=0
+   export LOG_FILE=
+   ```
+
+   Why each one is set:
+
+   | Variable | Why it is set |
+   | --- | --- |
+   | `POSTGRES_HOST` | Required. `127.0.0.1`, where the PostgreSQL container publishes |
+   | `POSTGRES_USERNAME` | Required. Also the container's superuser |
+   | `POSTGRES_PASSWORD` | Required. Also the container's password |
+   | `POSTGRES_DATABASE` | Required. The container creates it |
+   | `RABBITMQ_HOST` | Defaults to `rabbitmq`, the compose service name, which does not resolve outside the stack |
+   | `RABBITMQ_USERNAME`, `RABBITMQ_PASSWORD` | Default to `groovemap`; the broker below is started with these |
+
+   `POSTGRES_PORT` and `RABBITMQ_PORT` choose the host ports the containers publish on,
+   `STARTUP_DELAY=0` skips the wait for compose dependencies, and an empty `LOG_FILE` keeps
+   logs on the console rather than in `/logs`. [Operations](docs/operations.md#configuration)
+   lists every other variable.
+
+2. Start PostgreSQL and RabbitMQ. `--rm` removes each container, and its anonymous volume,
+   when it stops.
+
+   ```bash
+   docker run --detach --rm --name discogs-sql-loader-postgres --env POSTGRES_USER="$POSTGRES_USERNAME" --env POSTGRES_PASSWORD --env POSTGRES_DB="$POSTGRES_DATABASE" --publish "127.0.0.1:$POSTGRES_PORT:5432" postgres:19-alpine@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f
+   docker run --detach --rm --name discogs-sql-loader-rabbitmq --env RABBITMQ_DEFAULT_USER="$RABBITMQ_USERNAME" --env RABBITMQ_DEFAULT_PASS="$RABBITMQ_PASSWORD" --publish "127.0.0.1:$RABBITMQ_PORT:5672" rabbitmq:4-management@sha256:c200fd496482cda18c412be4e6f244830e1e75949b8cf5f0e887cea9ea456109
+   ```
+
+   Both are ready when these two commands succeed:
+
+   ```bash
+   docker exec discogs-sql-loader-postgres pg_isready --quiet --host 127.0.0.1
+   docker exec --user rabbitmq discogs-sql-loader-rabbitmq rabbitmq-diagnostics -q check_port_listener 5672
+   ```
+
+3. Apply the schema. The loader never creates or migrates database objects
+   ([PostgreSQL persistence boundary](docs/database-schema.md)); `database-schema` does, and
+   deployments run its initializer image before the loader starts. Locally,
+   `just local-schema` applies the PostgreSQL half of the same pinned revision from the dev
+   dependency. The `database-schema` command that dependency also installs applies the Neo4j
+   schema too, and fails when no Neo4j is running.
+
+   ```bash
+   just local-schema
+   ```
+
+4. Start the loader and leave it running. It declares its exchanges and quorum queues,
+   then serves `http://127.0.0.1:8002/health`.
+
+   ```bash
+   uv run discogs-sql-loader
+   ```
+
+5. In a second shell, run the step 1 exports again, then publish one sample artist and read
+   its row back.
+   The sample is the catalog-event contract's artist fixture, so the published body is:
+
+   ```json
+   {"id": "1", "name": "Contract Artist", "sha256": "bbe0e093efac693ccba00fa9178a500aac498a7d0ab661c86316c10bdedd6f74"}
+   ```
+
+   ```bash
+   just local-publish-sample
+   sleep 6  # the loader flushes a batch every POSTGRES_BATCH_FLUSH_INTERVAL (5 s)
+   docker exec discogs-sql-loader-postgres psql --username "$POSTGRES_USERNAME" --dbname "$POSTGRES_DATABASE" --command "SELECT data_id, data->>'name' AS name FROM artists"
+   ```
+
+   The query returns one row: `data_id` `1`, `name` `Contract Artist`. `just
+   local-publish-sample` fails, rather than dropping the record, if the loader has not
+   declared its exchange and bound its queue yet. Both helper steps refuse a host that is
+   not loopback.
+
+6. Stop the loader with Ctrl-C, then remove the containers:
+
+   ```bash
+   docker stop discogs-sql-loader-postgres discogs-sql-loader-rabbitmq
+   ```
 
 ## Operational behavior
 
