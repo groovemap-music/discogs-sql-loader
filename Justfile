@@ -18,26 +18,30 @@ lint:
 contract-check:
     uv run python scripts/check-contracts.py
 
-# CI's required publication-hygiene step, at the revision this repository pins reusable-ci.yml to.
+# CI's required publication-hygiene step, at the release this repository pins reusable-ci.yml to.
 hygiene *args:
     #!/usr/bin/env bash
     set -euo pipefail
     set -- {{args}}
-    pin="$(cat .github/workflows/*.yml | sed -nE 's#^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]*groovemap-music/automation/\.github/workflows/reusable-ci\.yml@([^[:space:]]+).*#\2#p' | sort -u)"
-    if [[ ! "$pin" =~ ^[0-9a-f]{40}$ ]]; then
-      echo "ERROR .github/workflows/*.yml must pin reusable-ci.yml to exactly one full commit SHA" >&2
-      exit 2
-    fi
-    cache="$(git rev-parse --git-common-dir)/publication-hygiene"
+    verifier=(python3 -I -B scripts/verify_automation_pin.py)
+    pin="$("${verifier[@]}" --offline --print-sha reusable-ci.yml)" || exit 2
+    cache="$(git rev-parse --git-common-dir)/publication-hygiene/verified"
     script="$cache/$pin.py"
     if [[ "${1:-}" == --fetch ]]; then
       if [[ ! -s "$script" ]]; then
+        # Only a script fetched after its pin was proven to be the commit its release tag names
+        # lands in the verified cache, so nothing unverified is ever fetched or run.
+        verified="$("${verifier[@]}" --print-sha reusable-ci.yml)" || exit 2
+        if [[ "$verified" != "$pin" ]]; then
+          echo "ERROR verified automation pin $verified differs from $pin" >&2
+          exit 2
+        fi
         mkdir -p "$cache"
         work="$(mktemp -d "$cache/fetch.XXXXXX")"
         trap 'rm -rf "$work"' EXIT
         git init --quiet --bare "$work/source"
-        git --git-dir="$work/source" fetch --quiet --depth=1 --no-tags https://github.com/groovemap-music/automation.git "$pin"
-        git --git-dir="$work/source" show "$pin:scripts/publication-hygiene.py" > "$work/script.py"
+        git --git-dir="$work/source" fetch --quiet --depth=1 --no-tags https://github.com/groovemap-music/automation.git "$verified"
+        git --git-dir="$work/source" show "$verified:scripts/publication-hygiene.py" > "$work/script.py"
         mv "$work/script.py" "$script"
       fi
       exit 0
