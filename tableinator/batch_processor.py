@@ -653,6 +653,35 @@ class PostgreSQLBatchProcessor:
         results = await asyncio.gather(*(self.flush_queue(data_type) for data_type in DATA_TYPES))
         return all(results)
 
+    async def flush_for_shutdown(self, timeout_s: float, cancel_wait_s: float = 1.0) -> bool:
+        """Write what can be written within ``timeout_s`` and leave the rest unsettled.
+
+        ``flush_all`` retries a failing type with backoff (1 + 2 + 4 + 8 + 16 s at the defaults), which
+        is right while the service runs and wrong at shutdown: the sleeps outlast Docker's stop grace
+        and gain nothing, because a delivery that stays unsettled goes back to RabbitMQ when the
+        connection closes. This makes one attempt per type and no sleeps. A flush still running at
+        the deadline is cancelled; its write's transaction rolls back, nothing is acked or nacked for
+        it, and the deliveries stay unacked for the broker to redeliver. Returns True only if no
+        type was left unsettled.
+        """
+        flushes = [asyncio.ensure_future(self._engine.flush(data_type)) for data_type in DATA_TYPES]
+        _, pending = await asyncio.wait(flushes, timeout=max(timeout_s, 0.0))
+        for flush in pending:
+            flush.cancel()
+        if pending:
+            await asyncio.wait(pending, timeout=max(cancel_wait_s, 0.0))
+        settled = True
+        for flush in flushes:
+            if not flush.done() or flush.cancelled() or flush.exception() is not None or flush.result() is not True:
+                settled = False
+        if not settled:
+            logger.warning(
+                "⚠️ Shutdown flush left deliveries unsettled; they stay unacked and RabbitMQ redelivers them",
+                pending=self._snapshot()["pending"],
+                timed_out=len(pending),
+            )
+        return settled
+
     async def periodic_flush(self) -> None:
         await self._engine.run_periodic()
 

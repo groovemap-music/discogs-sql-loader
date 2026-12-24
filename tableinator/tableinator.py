@@ -145,6 +145,93 @@ consumer_cancel_tasks: dict[str, asyncio.Task[None]] = {}  # {"artists": asyncio
 queues: dict[str, Any] = {}  # {"artists": queue_object, ...}
 CONSUMER_CANCEL_TIMEOUT = 5.0  # Bound cancel-ok and uncertain-channel recovery during completion/shutdown.
 consumer_cancellation_failed = False
+
+# Total time the teardown after SIGTERM may take. Docker sends SIGKILL after 10 s by default
+# (`stop_grace_period`), and telemetry still has to flush after this, so the default leaves 2 s.
+# Work that cannot finish inside it stays unacked and RabbitMQ redelivers it.
+SHUTDOWN_GRACE_MIN_S = 2.0
+SHUTDOWN_GRACE_MAX_S = 600.0
+# Kept back from the budget for closing RabbitMQ and the pool after the flush.
+SHUTDOWN_CLOSE_RESERVE_S = 2.0
+# Last slice of the budget, for flushing telemetry. shutdown_telemetry makes three flush/shutdown
+# calls, each given a third of this, so an unreachable collector cannot outlast the grace.
+SHUTDOWN_TELEMETRY_S = 1.5
+
+
+def parse_shutdown_grace_s(raw: str | None) -> float:
+    """Return the shutdown budget in seconds from ``SHUTDOWN_GRACE_S`` (default 8); reject nonsense."""
+    if raw is None or not raw.strip():
+        return 8.0
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ValueError(f"SHUTDOWN_GRACE_S={raw!r} is not a number") from None
+    if not SHUTDOWN_GRACE_MIN_S <= value <= SHUTDOWN_GRACE_MAX_S:
+        raise ValueError(f"SHUTDOWN_GRACE_S={value:g} must be between {SHUTDOWN_GRACE_MIN_S:g} and {SHUTDOWN_GRACE_MAX_S:g} seconds")
+    return value
+
+
+SHUTDOWN_GRACE_S = parse_shutdown_grace_s(os.environ.get("SHUTDOWN_GRACE_S"))
+
+
+# Absolute (monotonic) end of the stop grace for the shutdown in progress; None before one starts.
+shutdown_grace_deadline: float | None = None
+
+
+def begin_shutdown_clock() -> float:
+    """Fix and return the end of the stop grace, counted from the signal (or from now for an interrupt)."""
+    global shutdown_grace_deadline
+    anchor = shutdown_requested_at if shutdown_requested_at is not None else time.monotonic()
+    shutdown_grace_deadline = anchor + SHUTDOWN_GRACE_S
+    return shutdown_grace_deadline
+
+
+def reset_shutdown_clock() -> None:
+    global shutdown_grace_deadline, shutdown_requested_at
+    shutdown_grace_deadline = None
+    shutdown_requested_at = None
+
+
+def telemetry_timeout_s() -> float:
+    """Per-call timeout for ``shutdown_telemetry``: a third of the grace left, 0.1 s at least, 5 s at most."""
+    if shutdown_grace_deadline is None:
+        return 5.0
+    return min(5.0, max((shutdown_grace_deadline - time.monotonic()) / 3, 0.1))
+
+
+async def stop_task_within(task: asyncio.Task[Any], deadline: float, step: str) -> None:
+    """Cancel ``task`` and wait for it, but not past ``deadline``; a task that will not stop is left."""
+    task.cancel()
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        logger.error("❌ Shutdown budget spent; did not wait for task", step=step)
+        return
+    done, _ = await asyncio.wait({task}, timeout=remaining)
+    if not done:
+        logger.error("❌ Task did not stop within the shutdown budget; abandoned", step=step)
+    elif not task.cancelled():
+        task.exception()  # mark retrieved
+
+
+async def within_shutdown_deadline(awaitable: Any, deadline: float, step: str) -> Any:
+    """Await one teardown step for at most the time left before ``deadline`` (monotonic).
+
+    A step that does not finish is cancelled and logged; teardown goes on, so the process still exits
+    inside the stop grace. Returns the step's result, or None when it timed out.
+    """
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        if asyncio.iscoroutine(awaitable):
+            awaitable.close()
+        logger.error("❌ Shutdown budget spent; skipped step", step=step)
+        return None
+    try:
+        return await asyncio.wait_for(awaitable, timeout=remaining)
+    except TimeoutError:
+        logger.error("❌ Shutdown step exceeded the budget; abandoned", step=step, shutdown_grace_s=SHUTDOWN_GRACE_S)
+        return None
+
+
 # Tags missing from the delivery channel on the previous check; see consumers_lost_at_broker.
 suspected_lost_tags: set[str] = set()
 CONSUMER_CANCEL_DELAY = int(os.environ.get("CONSUMER_CANCEL_DELAY", "300"))  # Default 5 minutes
@@ -493,6 +580,8 @@ def batch_config() -> BatchConfig:
 # Global shutdown flag, and the signal that set it (for the log line emitted from normal code).
 shutdown_requested = False
 shutdown_signum: int | None = None
+# Monotonic time the shutdown request arrived; the stop-grace deadline counts from it.
+shutdown_requested_at: float | None = None
 
 
 def signal_handler(signum: int, _frame: Any) -> None:
@@ -502,8 +591,9 @@ def signal_handler(signum: int, _frame: Any) -> None:
     raise ``RuntimeError: reentrant call inside <stdout>``. The receipt is logged by
     ``announce_shutdown_request`` from normal code instead.
     """
-    global shutdown_requested, shutdown_signum
+    global shutdown_requested, shutdown_signum, shutdown_requested_at
     shutdown_signum = signum
+    shutdown_requested_at = time.monotonic()
     shutdown_requested = True
 
 
@@ -2314,6 +2404,7 @@ async def main() -> None:
         seen_keeper_interval
 
     # Set up signal handlers for graceful shutdown
+    reset_shutdown_clock()
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)
 
@@ -2612,72 +2703,61 @@ async def main() -> None:
             # Stop new deliveries FIRST, before the multi-second flush/teardown
             # below: a still-subscribed consumer keeps being handed messages it
             # can only leave unacked.
-            await cancel_all_consumers()
+            # One deadline for the whole teardown, counted from the signal (or from now for an
+            # interrupt), with the telemetry flush's slice kept at the end.
+            shutdown_deadline = begin_shutdown_clock() - SHUTDOWN_TELEMETRY_S
+            await within_shutdown_deadline(cancel_all_consumers(), shutdown_deadline, "cancel consumers")
             if consumer_cancellation_failed:
-                await _reset_durable_broker()
+                await within_shutdown_deadline(_reset_durable_broker(), shutdown_deadline, "reset broker")
 
             if durable_refresh_recovery_task is not None:
-                durable_refresh_recovery_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await durable_refresh_recovery_task
+                await stop_task_within(durable_refresh_recovery_task, shutdown_deadline, "durable refresh recovery")
                 durable_refresh_recovery_task = None
 
             if durable_refresh_worker_task is not None:
-                durable_refresh_worker_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await durable_refresh_worker_task
+                await stop_task_within(durable_refresh_worker_task, shutdown_deadline, "durable refresh worker")
                 durable_refresh_worker_task = None
 
             # Cancel progress reporting
-            progress_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await progress_task
+            await stop_task_within(progress_task, shutdown_deadline, "progress reporter")
 
             # Cancel connection check task
             if connection_check_task:
-                connection_check_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await connection_check_task
+                await stop_task_within(connection_check_task, shutdown_deadline, "queue checker")
                 logger.info("✅ Queue checker task stopped")
 
             # Cancel batch flush task and flush remaining messages
             if batch_flush_task:
-                batch_flush_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await batch_flush_task
+                await stop_task_within(batch_flush_task, shutdown_deadline, "periodic flush")
             if batch_stall_task:
-                batch_stall_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await batch_stall_task
+                await stop_task_within(batch_stall_task, shutdown_deadline, "stall reporter")
             if seen_keeper_task:
-                seen_keeper_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await seen_keeper_task
+                await stop_task_within(seen_keeper_task, shutdown_deadline, "seen list keeper")
             if batch_processor:
                 batch_processor.shutdown()
                 try:
-                    await batch_processor.flush_all()
-                    logger.info("✅ Batch processor flushed and stopped")
+                    flush_budget_s = max(shutdown_deadline - time.monotonic() - SHUTDOWN_CLOSE_RESERVE_S, 0.0)
+                    flushed = await within_shutdown_deadline(batch_processor.flush_for_shutdown(flush_budget_s), shutdown_deadline, "flush")
+                    if flushed:
+                        logger.info("✅ Batch processor flushed and stopped")
                 except Exception as e:
                     logger.warning("⚠️ Error flushing batch processor", error=str(e))
 
             # Cancel any pending consumer cancellation tasks
-            pending_cancellations = list(consumer_cancel_tasks.values())
-            for task in pending_cancellations:
-                task.cancel()
-            if pending_cancellations:
-                await asyncio.gather(*pending_cancellations, return_exceptions=True)
+            for task in list(consumer_cancel_tasks.values()):
+                await stop_task_within(task, shutdown_deadline, "consumer cancel timer")
 
             # Only release the pool budget after transport closure confirms that
             # RabbitMQ has cancelled and joined every callback using this pool.
-            await close_database_after_broker_drain()
+            await within_shutdown_deadline(close_database_after_broker_drain(), shutdown_deadline, "close broker and pool")
 
         # Stop health server
         health_server.stop()
 
     # Force-flush and shut down the meter provider last, so any metrics recorded during
-    # the teardown sequence above still land in the final export.
-    shutdown_telemetry()
+    # the teardown sequence above still land in the final export. Its three calls share what is
+    # left of the grace, so an unreachable collector cannot push the exit past the stop grace.
+    shutdown_telemetry(timeout_s=telemetry_timeout_s())
 
 
 def cli() -> None:
