@@ -1690,6 +1690,46 @@ class TestOnDataMessageExtended:
         mock_message.nack.assert_called_once_with(requeue=False)
 
     @pytest.mark.asyncio
+    @patch("tableinator.tableinator.shutdown_requested", False)
+    async def test_missing_id_logs_keys_and_size_not_values(self) -> None:
+        """A record with no id is logged by shape, never by content."""
+        from structlog.testing import capture_logs
+
+        mock_message = AsyncMock(spec=AbstractIncomingMessage)
+        payload = {"sha256": "e" * 64, "title": "UNIQUE-VALUE-7f3a", **{f"k{i:02d}": "v" for i in range(30)}}
+        mock_message.body = json.dumps(payload).encode()
+        mock_message.routing_key = "releases"
+
+        with capture_logs() as logs:
+            await on_data_message(mock_message, "releases")
+
+        mock_message.nack.assert_called_once_with(requeue=False)
+        (entry,) = [e for e in logs if "missing 'id'" in e["event"]]
+        assert entry["payload_bytes"] == len(mock_message.body)
+        assert entry["payload_key_count"] == 32
+        assert len(entry["payload_keys"]) == 20
+        assert entry["payload_keys"] == sorted(entry["payload_keys"])
+        assert entry["sha256"] == "e" * 64
+        assert "data" not in entry
+        assert "UNIQUE-VALUE-7f3a" not in repr(logs)
+
+    @pytest.mark.asyncio
+    @patch("tableinator.tableinator.shutdown_requested", False)
+    async def test_parse_failure_logs_no_body_content(self) -> None:
+        """An undecodable body is described by class and size only."""
+        from structlog.testing import capture_logs
+
+        mock_message = AsyncMock(spec=AbstractIncomingMessage)
+        mock_message.body = b'{"title": "UNIQUE-VALUE-9c1d", broken'
+        mock_message.routing_key = "releases"
+
+        with capture_logs() as logs:
+            await on_data_message(mock_message, "releases")
+
+        mock_message.nack.assert_called_once_with(requeue=False)
+        assert "UNIQUE-VALUE-9c1d" not in repr(logs)
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("bad_id", [None, ""])
     @patch("tableinator.tableinator.shutdown_requested", False)
     async def test_handles_falsy_id_field(self, bad_id: str | None) -> None:
