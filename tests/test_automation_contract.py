@@ -40,6 +40,7 @@ REPOSITORY_EXTENSIONS = {
     "benchmark-poison",
     "benchmark-write-path",
     "contract-check",
+    "docs-check",
     "hygiene",
     "local-publish-sample",
     "local-schema",

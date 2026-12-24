@@ -2,8 +2,7 @@
 
 History sanitation runs only in separate backup and sanitized clones. It removes `.planning/`,
 `docs/superpowers/`, `docs/specs/`, and extraction-only migration records from every reachable
-commit. The private `planning-archive` repository at commit
-`daf82a149aaa382b3cebbd4b43d3c82e53d4128e` preserves the source records, including the
+commit. A private repository, kept outside this project, preserves the source records, including the
 canonical readable planning trees.
 
 ```mermaid

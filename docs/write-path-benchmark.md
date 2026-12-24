@@ -56,7 +56,7 @@ and `--seed`. Same seed gives the same data: WAL size is identical between runs 
 throughput repeated within 1% (368.0 and 364.7 releases/s on 2026-11-04, Docker on a Mac). Treat differences
 under about 15% as noise on a busy machine, and run each variant more than once.
 
-## Artist and master write paths (gm-discogs-sql-loader-2njb)
+## Artist and master write paths
 
 **Scope: these numbers cover the insert path only.** Every record written is new, so the hash gate never finds an
 existing row. The changed-row path (hash differs: upsert conflict update, `DELETE` then re-insert of derived edges)
@@ -89,14 +89,14 @@ document-scoped `DELETE`s each cost under 80 ms in total.
 - Batch 2000 and two workers did not give a consistent gain for either type (artists 4 765 and 5 135,
   masters 3 917 and 6 363 records/s, against 3 370-6 444 and 4 391-4 707 at the baseline): inside the
   noise on this machine. No change to batch size or worker count follows from these two types; the
-  sweep for the whole load is gm-discogs-sql-loader-pf94.
+  sweep for the whole load is still to do.
 - The largest relations, `member_of` for artists and `master_in_style` for masters, take about 30% of
   server time each. Both are insert-only (`ON CONFLICT DO NOTHING`) and scale with the number of edges;
   there is no redundant work to remove.
 
 **Fixes filed:** none. No statement in either path is out of proportion to the rows it writes.
 
-## Batch size and worker count (gm-discogs-sql-loader-pf94)
+## Batch size and worker count
 
 Measured 2026-11-04 on v0.4.3 with the pinned schema (`groovemap-database-schema` 0.6.1), real PostgreSQL 18 in
 a fresh container per cell, 12 000 releases, seed 1, two repetitions per cell. Insert path only (see above).

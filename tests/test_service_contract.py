@@ -68,4 +68,4 @@ def test_publication_docs_preserve_separate_operator_gates() -> None:
     assert "explicit operator" in release
     assert "Visibility, tags" in release
     assert "Explicit operator approval" in history
-    assert "daf82a149aaa382b3cebbd4b43d3c82e53d4128e" in history
+    assert "private repository" in history
