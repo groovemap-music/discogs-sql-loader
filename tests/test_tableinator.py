@@ -562,7 +562,8 @@ class TestOnDataMessage:
             patch.dict("os.environ", {"STARTUP_DELAY": "0"}),
             pytest.raises(service.StartupFailure, match="previous PostgreSQL writer lifespan"),
         ):
-            config_type.from_env.return_value = MagicMock()
+            # The pool size is validated before the start-up delay now, so it must be a real number.
+            config_type.from_env.return_value = MagicMock(postgres_pool_max_size=12)
             await service.main()
 
     @pytest.mark.asyncio

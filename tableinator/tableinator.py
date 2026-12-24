@@ -2417,15 +2417,9 @@ async def main() -> None:
     start_event_loop_monitor()
     logger.info("🚀 Starting GrooveMap discogs-sql-loader with PostgreSQL connection pooling")
 
-    # Add startup delay for dependent services
-    startup_delay = int(os.environ.get("STARTUP_DELAY", "5"))
-    if startup_delay > 0:
-        logger.info(
-            f"⏳ Waiting {startup_delay} seconds for dependent services to start...",
-            startup_delay=startup_delay,
-        )
-        await asyncio.sleep(startup_delay)
-
+    # Read and validate every setting before the start-up delay. The delay exists to let
+    # dependencies come up, so it only applies to a valid configuration; a misconfigured
+    # container fails at once with the same message and exit code. Nothing here connects.
     # Initialize configuration
     try:
         config = TableinatorConfig.from_env()
@@ -2433,11 +2427,11 @@ async def main() -> None:
         logger.error("❌ Configuration error", error=str(e))
         raise StartupFailure("configuration error") from e
 
-    # A previous lifespan with an unconfirmed broker close may still have
-    # callbacks using its pool budget. Never create a competing budget/pool.
-    if connection_pool is not None or isinstance(write_admission, WriteAdmission):
-        raise StartupFailure("previous PostgreSQL writer lifespan did not drain")
-
+    try:
+        startup_delay = int(os.environ.get("STARTUP_DELAY", "5"))
+    except ValueError as e:
+        logger.error("❌ Configuration error", error=str(e))
+        raise StartupFailure("configuration error") from e
     durable_refresh_active = os.environ.get("DERIVED_REFRESH_MODE", "durable").lower() != "inline"
     try:
         requested_seen_mode = configured_mode()
@@ -2451,6 +2445,19 @@ async def main() -> None:
     except ValueError as e:
         logger.error("❌ Invalid PostgreSQL writer admission capacity", error=str(e), configured_pool_max=config.postgres_pool_max_size)
         raise StartupFailure("invalid PostgreSQL writer admission capacity") from e
+
+    # Add startup delay for dependent services
+    if startup_delay > 0:
+        logger.info(
+            f"⏳ Waiting {startup_delay} seconds for dependent services to start...",
+            startup_delay=startup_delay,
+        )
+        await asyncio.sleep(startup_delay)
+
+    # A previous lifespan with an unconfirmed broker close may still have
+    # callbacks using its pool budget. Never create a competing budget/pool.
+    if connection_pool is not None or isinstance(write_admission, WriteAdmission):
+        raise StartupFailure("previous PostgreSQL writer lifespan did not drain")
 
     # Start health server
     health_server = HealthServer(config.health_port, get_health_data)
