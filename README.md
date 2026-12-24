@@ -36,7 +36,12 @@ image name is `ghcr.io/groovemap-music/discogs-sql-loader`; tag releases publish
 `linux/amd64` and `linux/arm64` multi-platform index.
 
 `just setup` also fetches the publication-hygiene script that CI runs, pinned to the
-`reusable-ci.yml` revision in `.github/workflows/ci.yml`; `just check` runs it offline.
+`reusable-ci.yml` release in `.github/workflows/ci.yml`; `just check` runs it offline.
+Automation is pinned as `@<40-hex commit> # vX.Y.Z` so Dependabot can move it release by
+release. Before anything is fetched, `scripts/verify_automation_pin.py` checks that each
+commit is the one its release tag names in `groovemap-music/automation`, and the `Automation
+pin` CI job runs the same check on every pin. `Automation pin` must be a required check in the
+repository ruleset (a repository-settings change for the operator).
 `just check` checks formatting, lints the source, verifies promoted contracts, scans for
 secrets, rejects committed bytecode and local home paths, type-checks, runs the mocked unit
 and regression suite with coverage, builds and installs the wheel, checks licenses, and

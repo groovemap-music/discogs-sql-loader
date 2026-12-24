@@ -5,10 +5,10 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from scripts import verify_automation_pin
+
 
 ROOT = Path(__file__).parent.parent
-AUTOMATION_CI_REVISION = "233a6a1d2c29f8c8fe6a7c36b19dc385936a044c"
-AUTOMATION_RELEASE_REVISION = "233a6a1d2c29f8c8fe6a7c36b19dc385936a044c"
 PYTHON_LIBRARIES_REVISION = "a81314453ac6d72870d415567d0fac330e5a9278"
 
 # Shared capabilities from automation docs/justfile-contract.md, the set the provider validator
@@ -68,18 +68,12 @@ def test_justfile_exposes_only_shared_capabilities_and_declared_extensions() -> 
     assert '(hygiene "--base" "origin/main")' in justfile.split("\nsource-check:", 1)[1].split("\n", 1)[0]
 
 
-def test_reusable_workflows_are_immutably_pinned() -> None:
-    expected = {
-        "ci.yml": ("reusable-ci.yml", AUTOMATION_CI_REVISION),
-        "release.yml": ("reusable-release.yml", AUTOMATION_RELEASE_REVISION),
-    }
-    for name, (reusable_name, revision) in expected.items():
+def test_reusable_workflows_are_pinned_to_a_commit_and_its_release_tag() -> None:
+    expected = {"ci.yml": "reusable-ci.yml", "release.yml": "reusable-release.yml"}
+    for name, reusable_name in expected.items():
         workflow = (ROOT / ".github" / "workflows" / name).read_text()
-        refs = re.findall(
-            rf"uses: groovemap-music/automation/\.github/workflows/{reusable_name}@([^\s]+)",
-            workflow,
-        )
-        assert refs == [revision]
+        pins = verify_automation_pin.parse_workflow(name, workflow.encode())
+        assert [pin.name for pin in pins] == [reusable_name]
         assert "groovemap-music/.github/" not in workflow
         assert "secrets: inherit" not in workflow
 
@@ -91,7 +85,7 @@ def test_dependabot_pull_requests_run_the_ordinary_required_ci_graph() -> None:
     assert "schedule:" in workflow
     assert "workflow_dispatch:" in workflow
     jobs = workflow.split("jobs:\n", 1)[1]
-    assert re.findall(r"^  ([a-zA-Z0-9_-]+):\s*$", jobs, re.MULTILINE) == ["required", "parity"]
+    assert re.findall(r"^  ([a-zA-Z0-9_-]+):\s*$", jobs, re.MULTILINE) == ["required", "automation-pin", "parity"]
     assert "jobs:\n  required:" in workflow
     assert "github.actor" not in workflow.lower()
     assert "dependabot" not in workflow.lower()
@@ -125,6 +119,17 @@ def test_dependabot_pull_requests_run_the_ordinary_required_ci_graph() -> None:
         "groovemap_ci_app_private_key",
     ):
         assert marker not in workflow.lower()
+
+    pin_job = jobs.split("\n  automation-pin:\n", 1)[1].split("\n  parity:\n", 1)[0]
+    assert "name: Automation pin" in pin_job
+    assert "runs-on: ubuntu-24.04" in pin_job
+    assert "permissions:\n      contents: read\n" in pin_job
+    assert "persist-credentials: false" in pin_job
+    assert "secrets" not in pin_job
+    assert "setup-command" not in pin_job
+    assert "check-command" not in pin_job
+    assert re.findall(r"uses: (\S+)", pin_job) == ["actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"]
+    assert "run: python3 -I -B scripts/verify_automation_pin.py" in pin_job
 
     parity = jobs.split("\n  parity:\n", 1)[1]
     assert "run: just test-parity" in parity
