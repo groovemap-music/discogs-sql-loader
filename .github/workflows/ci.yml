@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   required:
-    uses: groovemap-music/automation/.github/workflows/reusable-ci.yml@8e00573c94eac5e4f9a5cad6b989b51f6572fde5
+    uses: groovemap-music/automation/.github/workflows/reusable-ci.yml@8e00573c94eac5e4f9a5cad6b989b51f6572fde5 # v0.1.0
     with:
       runner: ubuntu-24.04
       language: python
@@ -32,6 +32,21 @@ jobs:
       upload-codecov: true
     secrets:
       CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+  automation-pin:
+    name: Automation pin
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify every automation pin is the release it names
+        run: python3 -I -B scripts/verify_automation_pin.py
 
   parity:
     name: Cross-store parity
