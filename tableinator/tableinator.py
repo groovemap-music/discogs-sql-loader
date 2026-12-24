@@ -2205,129 +2205,84 @@ async def _validate_record(
     return True
 
 
-async def _process_data_message(message: AbstractIncomingMessage, data_type: str, span: Any) -> None:
-    global derived_relation_refresh_last_refused
+async def _hand_off_to_batch(
+    processor: PostgreSQLBatchProcessor,
+    message: AbstractIncomingMessage,
+    data: dict[str, Any],
+    data_type: str,
+    span: Any,
+) -> None:
+    """Give a validated record to the batch processor, which owns its ack, nack and requeue from here."""
+    accepted = await processor.add_message(
+        data_type=data_type,
+        data=data,
+        ack_callback=message.ack,
+        # This delivery's CONSUMER span closes when the handler returns, long
+        # before the batch it joined is written, so the flush span links back to
+        # it instead of nesting under it.
+        span_context=telemetry.span_context_of(span),
+        # requeue=False: this callback nacks permanently-invalid input
+        # (unknown data_type, missing 'id', normalize failure, poison
+        # batch) — send it straight to the DLQ instead of retrying what
+        # cannot succeed. Matches the non-batch validation path above.
+        # Transient failures are held in memory and retried in-process.
+        nack_callback=lambda: message.nack(requeue=False),
+        # A delivery held in PostgreSQL backoff past BATCH_MAX_HOLD_S goes back to the
+        # broker, which redelivers it later. The engine counts those returns from
+        # these headers and dead-letters one past BatchConfig.max_requeues.
+        requeue_callback=lambda: message.nack(requeue=True),
+        headers=getattr(message, "headers", None),
+    )
 
-    message_started = time.perf_counter()
+    # Only update progress tracking when message was actually accepted
+    if accepted and data_type in message_counts:
+        message_counts[data_type] += 1
+        last_message_time[data_type] = time.time()
+    return
 
-    def record_terminal(outcome: str, error_type: str | None = None) -> None:
-        """Record this delivery's outcome once it reaches a terminal ack/nack.
 
-        Covers both the domain groovemap.pipeline.messages/.message.duration metrics
-        and, since this handler consumes via ``queue.consume`` directly rather than
-        through ``common.process_message_with_retry``, the messaging.client.* metrics
-        that wrapper would otherwise have emitted for free. A message handed to the
-        batch processor (BATCH_MODE) is NOT terminal here — its outcome is recorded by
-        batch_processor.py when the batch it lands in actually flushes.
-        """
-        duration = time.perf_counter() - message_started
-        telemetry.record_message(data_type, outcome, duration)
-        telemetry.record_consumed_message(data_type, duration, error_type)
+def _prepare_record(data: dict[str, Any], data_type: str) -> tuple[str, str | None, dict[str, Any]]:
+    """Normalise one record for a single-row write; returns ``(data_id, dump_version, data)``."""
+    data_id: str = data["id"]
+    # An envelope field, never stored in `data` (tableinator.record_version).
+    dump_version = take_dump_version(data)
 
-    if shutdown_requested:
-        # Leave the delivery UNACKED — never nack(requeue=True) here. The
-        # consumer is still subscribed at this point, so a requeue is redelivered
-        # within milliseconds and nacked again, in a hot loop that nothing ends.
-        # Returning without settling lets the connection close requeue them
-        # exactly once, which spends one x-delivery-count.
-        logger.debug("🛑 Shutdown requested, leaving message unacked for redelivery")
-        return
+    # Apply consumer-side normalization (year parsing from date strings)
+    data = normalize_record(data_type, data)
 
-    try:
-        data: dict[str, Any] = loads(message.body)
+    # Extract record details for logging
+    record_name = None
+    if data_type == "artists":
+        record_name = data.get("name", "Unknown Artist")
+    elif data_type == "labels":
+        record_name = data.get("name", "Unknown Label")
+    elif data_type == "releases":
+        record_name = data.get("title", "Unknown Release")
+    elif data_type == "masters":
+        record_name = data.get("title", "Unknown Master")
 
-        if data.get("type") not in ("file_complete", "extraction_complete"):
-            # The first record of the next extraction re-arms progress/stuck detection
-            # and invalidates the previous run's grace-period cancellation timer.
-            completed_files.discard(data_type)
-            extraction_signalled.discard(data_type)
-            pending_cancel = consumer_cancel_tasks.pop(data_type, None)
-            if pending_cancel is not None:
-                pending_cancel.cancel()
-
-        # Check if this is a file completion message
-        if data.get("type") == "file_complete":
-            await _handle_file_complete(message, data, data_type, record_terminal)
-            return
-
-        # Check if this is an extraction completion message
-        if data.get("type") == "extraction_complete":
-            await _handle_extraction_complete(message, data, data_type, record_terminal)
-            return
-
-        if not await _validate_record(message, data, data_type, record_terminal):
-            return
-
-        # If batch mode is enabled, delegate to batch processor
-        if BATCH_MODE and batch_processor is not None:
-            accepted = await batch_processor.add_message(
-                data_type=data_type,
-                data=data,
-                ack_callback=message.ack,
-                # This delivery's CONSUMER span closes when the handler returns, long
-                # before the batch it joined is written, so the flush span links back to
-                # it instead of nesting under it.
-                span_context=telemetry.span_context_of(span),
-                # requeue=False: this callback nacks permanently-invalid input
-                # (unknown data_type, missing 'id', normalize failure, poison
-                # batch) — send it straight to the DLQ instead of retrying what
-                # cannot succeed. Matches the non-batch validation path above.
-                # Transient failures are held in memory and retried in-process.
-                nack_callback=lambda: message.nack(requeue=False),
-                # A delivery held in PostgreSQL backoff past BATCH_MAX_HOLD_S goes back to the
-                # broker, which redelivers it later. The engine counts those returns from
-                # these headers and dead-letters one past BatchConfig.max_requeues.
-                requeue_callback=lambda: message.nack(requeue=True),
-                headers=getattr(message, "headers", None),
-            )
-
-            # Only update progress tracking when message was actually accepted
-            if accepted and data_type in message_counts:
-                message_counts[data_type] += 1
-                last_message_time[data_type] = time.time()
-            return
-
-        # Non-batch mode: process individual messages
-        data_id: str = data["id"]
-        # An envelope field, never stored in `data` (tableinator.record_version).
-        dump_version = take_dump_version(data)
-
-        # Apply consumer-side normalization (year parsing from date strings)
-        data = normalize_record(data_type, data)
-
-        # Extract record details for logging
-        record_name = None
-        if data_type == "artists":
-            record_name = data.get("name", "Unknown Artist")
-        elif data_type == "labels":
-            record_name = data.get("name", "Unknown Label")
-        elif data_type == "releases":
-            record_name = data.get("title", "Unknown Release")
-        elif data_type == "masters":
-            record_name = data.get("title", "Unknown Master")
-
-        # Log at debug level to reduce noise
-        if record_name:
-            logger.debug(
-                "🔄 Processing record",
-                data_type=data_type[:-1],
-                data_id=data_id,
-                record_name=record_name,
-            )
-        else:
-            logger.debug("🔄 Processing record", data_type=data_type[:-1], data_id=data_id)
-
-    except Exception as e:
-        # The decoder's message can quote the offending bytes, so log the class and size only.
-        logger.error(
-            "❌ Failed to parse message",
-            data_type=data_type,
-            error_type=type(e).__name__,
-            payload_bytes=len(message.body),
+    # Log at debug level to reduce noise
+    if record_name:
+        logger.debug(
+            "🔄 Processing record",
+            data_type=data_type[:-1],
+            data_id=data_id,
+            record_name=record_name,
         )
-        await message.nack(requeue=False)
-        record_terminal("failed", telemetry.error_type_of(e))
-        return
+    else:
+        logger.debug("🔄 Processing record", data_type=data_type[:-1], data_id=data_id)
+    return data_id, dump_version, data
+
+
+async def _persist_single_record(
+    message: AbstractIncomingMessage,
+    data_type: str,
+    data_id: str,
+    data: dict[str, Any],
+    dump_version: str | None,
+    span: Any,
+) -> None:
+    """Write one record through the shared delivery runner, which settles the delivery."""
 
     # Process record through the shared delivery runner. PostgreSQL policy stays
     # local; the runtime owns the single terminal ack/requeue/reject decision.
@@ -2396,6 +2351,80 @@ async def _process_data_message(message: AbstractIncomingMessage, data_type: str
             data_type=data_type,
             error_type=result.error_type,
         )
+
+
+async def _process_data_message(message: AbstractIncomingMessage, data_type: str, span: Any) -> None:
+    message_started = time.perf_counter()
+
+    def record_terminal(outcome: str, error_type: str | None = None) -> None:
+        """Record this delivery's outcome once it reaches a terminal ack/nack.
+
+        Covers both the domain groovemap.pipeline.messages/.message.duration metrics
+        and, since this handler consumes via ``queue.consume`` directly rather than
+        through ``common.process_message_with_retry``, the messaging.client.* metrics
+        that wrapper would otherwise have emitted for free. A message handed to the
+        batch processor (BATCH_MODE) is NOT terminal here — its outcome is recorded by
+        batch_processor.py when the batch it lands in actually flushes.
+        """
+        duration = time.perf_counter() - message_started
+        telemetry.record_message(data_type, outcome, duration)
+        telemetry.record_consumed_message(data_type, duration, error_type)
+
+    if shutdown_requested:
+        # Leave the delivery UNACKED — never nack(requeue=True) here. The
+        # consumer is still subscribed at this point, so a requeue is redelivered
+        # within milliseconds and nacked again, in a hot loop that nothing ends.
+        # Returning without settling lets the connection close requeue them
+        # exactly once, which spends one x-delivery-count.
+        logger.debug("🛑 Shutdown requested, leaving message unacked for redelivery")
+        return
+
+    try:
+        data: dict[str, Any] = loads(message.body)
+
+        if data.get("type") not in ("file_complete", "extraction_complete"):
+            # The first record of the next extraction re-arms progress/stuck detection
+            # and invalidates the previous run's grace-period cancellation timer.
+            completed_files.discard(data_type)
+            extraction_signalled.discard(data_type)
+            pending_cancel = consumer_cancel_tasks.pop(data_type, None)
+            if pending_cancel is not None:
+                pending_cancel.cancel()
+
+        # Check if this is a file completion message
+        if data.get("type") == "file_complete":
+            await _handle_file_complete(message, data, data_type, record_terminal)
+            return
+
+        # Check if this is an extraction completion message
+        if data.get("type") == "extraction_complete":
+            await _handle_extraction_complete(message, data, data_type, record_terminal)
+            return
+
+        if not await _validate_record(message, data, data_type, record_terminal):
+            return
+
+        # If batch mode is enabled, delegate to batch processor
+        if BATCH_MODE and batch_processor is not None:
+            await _hand_off_to_batch(batch_processor, message, data, data_type, span)
+            return
+
+        # Non-batch mode: process individual messages
+        data_id, dump_version, data = _prepare_record(data, data_type)
+
+    except Exception as e:
+        # The decoder's message can quote the offending bytes, so log the class and size only.
+        logger.error(
+            "❌ Failed to parse message",
+            data_type=data_type,
+            error_type=type(e).__name__,
+            payload_bytes=len(message.body),
+        )
+        await message.nack(requeue=False)
+        record_terminal("failed", telemetry.error_type_of(e))
+        return
+
+    await _persist_single_record(message, data_type, data_id, data, dump_version, span)
 
 
 BATCH_STALL_REPORT_INTERVAL_S = 15.0
