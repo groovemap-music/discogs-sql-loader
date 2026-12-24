@@ -89,6 +89,7 @@ preferred for deployed containers.
 | Variable | Required/default | Purpose |
 | --- | --- | --- |
 | `CONSUMER_CANCEL_DELAY` | `300` seconds | Grace period after `file_complete`; `0` disables cancellation |
+| `SHUTDOWN_GRACE_S` | `8` seconds | Total time the teardown after SIGTERM may take, from 2 to 600. Other values fail at start. See [Stopping the loader](#stopping-the-loader). |
 | `QUEUE_CHECK_INTERVAL` | `3600` seconds | Poll interval after all queues become idle |
 | `STUCK_CHECK_INTERVAL` | `30` seconds | Consumer recovery check interval. A consumer must be missing on two consecutive checks before the connection is rebuilt |
 | `STARTUP_IDLE_TIMEOUT` | `30` seconds | Delay before entering quiet idle mode |
@@ -285,8 +286,33 @@ would stand between it and the table.
 
 Completion state is in memory. On process restart, the producer may resume and skip
 files completed earlier. The delete guard is therefore part of the restart-safety
-contract. During shutdown, consumers are canceled before the potentially slow batch
-flush so RabbitMQ does not keep delivering messages that the process cannot settle.
+contract.
+
+### Stopping the loader
+
+On SIGTERM the loader cancels its consumers first, so RabbitMQ stops delivering messages it
+cannot settle, then makes one flush attempt per data type, then closes RabbitMQ and the
+PostgreSQL pool, then flushes telemetry. **One deadline, `SHUTDOWN_GRACE_S` (8 s by default),
+bounds all of it, counted from the moment the signal arrives.** Each step gets only what is left
+of it, and a step that does not finish is cancelled or abandoned and logged. The last 1.5 s are
+kept for the telemetry flush, whose three calls share it, and the flush gets the budget minus 2 s
+kept for the closes. A test with every step stuck pins the total at under `SHUTDOWN_GRACE_S` + 1 s.
+Before this bound a failing write was retried with backoff (1 + 2 + 4 + 8 + 16 = 31 s), longer
+than Docker's 10 s stop grace, so the container was SIGKILLed mid-flush.
+
+Work that does not finish in time is never acked. A write still running at the deadline is
+cancelled and its transaction rolls back, so a batch is written whole or not at all. Its messages
+stay unacked and RabbitMQ redelivers them when the connection closes, or when the process exits
+if the close was skipped. If the same batch was in fact committed just before the cancel landed,
+the redelivery is harmless: every write is `INSERT ... ON CONFLICT (data_id) DO UPDATE`, guarded
+by the record's hash and dump version, and the derived graph rows are `ON CONFLICT DO NOTHING`,
+so a second write of a record changes nothing.
+
+**Stop grace the loader needs:** `SHUTDOWN_GRACE_S` plus about 1 s for interpreter exit, so 9 s
+at the default. Docker's default `stop_grace_period` of 10 s is enough for the default, with
+about 1 s of margin. If you raise `SHUTDOWN_GRACE_S`, set `stop_grace_period` to at least
+`SHUTDOWN_GRACE_S` + 2 s. A higher value gives a slow but healthy flush longer to finish; a
+lower one leaves more messages to redeliver.
 
 ## Health and logs
 

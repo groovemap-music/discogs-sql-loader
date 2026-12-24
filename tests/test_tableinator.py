@@ -1106,7 +1106,7 @@ class TestMain:
                     await task
 
         mock_setup_telemetry.assert_called_once_with("tableinator")
-        mock_shutdown_telemetry.assert_called_once_with()
+        mock_shutdown_telemetry.assert_called_once()
         assert mock_record_consumer_started.call_count == 4  # one per DATA_TYPES entry
         assert report_purge_vetoes.await_count == 4  # the startup re-read, one per DATA_TYPES entry
 
