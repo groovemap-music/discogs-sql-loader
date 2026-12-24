@@ -237,6 +237,8 @@ derived_refresh_lock = asyncio.Lock()
 # a reversible deployment rollback while the additive schema objects remain in place.
 durable_refresh_active = False
 durable_refresh_ready = False
+# Tables the last schema check found missing or incompatible; empty once it passes.
+schema_missing_tables: list[str] = []
 durable_refresh_health: dict[str, Any] = {"status": "starting"}
 durable_refresh_worker_task: asyncio.Task[None] | None = None
 durable_refresh_recovery_task: asyncio.Task[None] | None = None
@@ -299,6 +301,13 @@ def retry_loops() -> dict[str, dict[str, int]]:
     return loops
 
 
+def not_consuming_message(missing_tables: list[str]) -> str:
+    """The one line that says why no consumer started: names tables only, never a DSN or credential."""
+    if not missing_tables:
+        return "Not consuming: the durable refresh state could not be verified. See the errors above."
+    return f"Not consuming: the database schema is missing. Apply database-schema, then restart. Missing or incompatible tables: {', '.join(missing_tables)}."
+
+
 def get_health_data() -> dict[str, Any]:
     """Get current health data for monitoring."""
     # Determine current task based on active consumers and recent activity
@@ -351,8 +360,18 @@ def get_health_data() -> dict[str, Any]:
     else:
         status = "healthy"
 
+    # Say why, in the log's words: a bare 503 left an operator guessing at an empty database.
+    schema_problem: dict[str, Any] = {}
+    if durable_refresh_active and not durable_refresh_ready and schema_missing_tables:
+        schema_problem = {
+            "reason": "schema_missing",
+            "message": not_consuming_message(schema_missing_tables),
+            "missing_tables": list(schema_missing_tables),
+        }
+
     return {
         "status": status,
+        **schema_problem,
         "service": SERVICE_NAME,
         "current_task": active_task,
         "progress": current_progress,
@@ -891,7 +910,7 @@ async def attempt_durable_recovery() -> bool:
     async with durable_refresh_pause_lock:
         if durable_refresh_broker_reset_pending and not await _reset_durable_broker():
             return False
-        if not await probe_durable_schema(connection_pool, logger):
+        if not await probe_durable_schema(connection_pool, logger, schema_missing_tables):
             durable_refresh_ready = False
             durable_refresh_paused = True
             durable_refresh_health.update({"status": "degraded", "consumer_pause": True, "last_sanitized_failure": "schema_unavailable"})
@@ -2393,7 +2412,7 @@ async def main() -> None:
         for data_type in DATA_TYPES:
             await report_purge_vetoes(data_type)
         if durable_refresh_active:
-            durable_refresh_ready = await probe_durable_schema(connection_pool, logger)
+            durable_refresh_ready = await probe_durable_schema(connection_pool, logger, schema_missing_tables)
             if durable_refresh_ready:
                 try:
                     await reconcile_legacy_latches(connection_pool, DATA_TYPES, logger)
@@ -2552,12 +2571,16 @@ async def main() -> None:
         if durable_refresh_active:
             durable_refresh_recovery_task = asyncio.create_task(durable_recovery_loop())
 
-        logger.info(
-            f"🚀 {SERVICE_NAME} started! Connected to AMQP broker ({len(DATA_TYPES)} fanout exchanges). "
-            f"Consuming from {len(DATA_TYPES)} queues with connection pool "
-            f"(max {config.postgres_pool_max_size} connections). "
-            "Ready to process messages into PostgreSQL. Press CTRL+C to exit"
-        )
+        if consumer_tags:
+            logger.info(
+                f"🚀 {SERVICE_NAME} started! Connected to AMQP broker ({len(DATA_TYPES)} fanout exchanges). "
+                f"Consuming from {len(consumer_tags)} queues with connection pool "
+                f"(max {config.postgres_pool_max_size} connections). "
+                "Ready to process messages into PostgreSQL. Press CTRL+C to exit",
+                consuming_queues=len(consumer_tags),
+            )
+        else:
+            logger.error(not_consuming_message(schema_missing_tables), missing_tables=list(schema_missing_tables))
 
         progress_task = asyncio.create_task(progress_reporter())
 

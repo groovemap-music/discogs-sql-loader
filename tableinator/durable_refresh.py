@@ -90,8 +90,24 @@ def ordered_version(value: Any) -> str:
     return version
 
 
-async def probe_durable_schema(connection_pool: Any, logger: Any) -> bool:
-    """Fail closed unless every job/lease/fence column and key is declared."""
+ENTITY_TABLES: Final = ("artists", "labels", "masters", "releases")
+
+
+async def probe_durable_schema(connection_pool: Any, logger: Any, gaps: list[str] | None = None) -> bool:
+    """Fail closed unless every entity table and every job/lease/fence column and key is declared.
+
+    When GAPS is given, every missing or incompatible table is appended to it (names only, public
+    schema), so a caller can say which tables to apply, not only that something is wrong.
+    """
+    found_gaps: set[str] = set()
+    try:
+        return await _probe_schema(connection_pool, logger, found_gaps)
+    finally:
+        if gaps is not None:
+            gaps[:] = sorted(found_gaps)
+
+
+async def _probe_schema(connection_pool: Any, logger: Any, found_gaps: set[str]) -> bool:
     required = {
         "loader_extraction_latch": {
             "loader": "text",
@@ -134,8 +150,19 @@ async def probe_durable_schema(connection_pool: Any, logger: Any) -> bool:
                 for table, columns in required.items()
             }
             missing = {table: columns for table, columns in missing.items() if columns}
+            found_gaps.update(missing)
+            await cursor.execute(
+                "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name = ANY(%s)",
+                (list(ENTITY_TABLES),),
+            )
+            present = {str(row[0]) for row in await cursor.fetchall()}
+            missing_entities = [name for name in ENTITY_TABLES if name not in present]
+            found_gaps.update(missing_entities)
+            if missing_entities:
+                logger.error("❌ Entity tables are missing", missing=missing_entities)
             if missing:
                 logger.error("❌ Durable refresh schema is missing or incompatible", missing=missing)
+            if missing or missing_entities:
                 return False
             await cursor.execute(
                 "SELECT ns.nspname || '.' || rel.relname, con.contype, "
@@ -159,12 +186,14 @@ async def probe_durable_schema(connection_pool: Any, logger: Any) -> bool:
                 (JOB, "f", ("generation", "loader", "version")),
             }
             if not expected.issubset(constraints):
+                found_gaps.update(table.removeprefix("public.") for table, _kind, _columns in expected - constraints)
                 logger.error("❌ Durable refresh schema has incompatible keys", missing=sorted(expected - constraints))
                 return False
             await cursor.execute("SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND tablename = 'loader_derived_refresh_job'")
             indexes = {str(row[0]) for row in await cursor.fetchall()}
             expected_indexes = {"idx_loader_derived_refresh_job_due", "idx_loader_derived_refresh_job_lease_expiry"}
             if not expected_indexes.issubset(indexes):
+                found_gaps.add(JOB.removeprefix("public."))
                 logger.error("❌ Durable refresh schema is missing scheduler indexes", missing=sorted(expected_indexes - indexes))
                 return False
             return True
