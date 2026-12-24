@@ -8,7 +8,7 @@ import uuid
 from asyncio import run
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 import structlog
 from common import (
@@ -96,8 +96,6 @@ from tableinator.seen_list import (
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from aio_pika.abc import AbstractIncomingMessage
 
 
@@ -1810,11 +1808,259 @@ async def on_data_message(message: AbstractIncomingMessage, data_type: str) -> N
         await _process_data_message(message, data_type, span)
 
 
+class TerminalRecorder(Protocol):
+    """The per-delivery callback that records a delivery's terminal outcome once."""
+
+    def __call__(self, outcome: str, error_type: str | None = None) -> None: ...
+
+
+class _PurgeOutcome(NamedTuple):
+    """What the stale-row purge step of an ``extraction_complete`` decided."""
+
+    ok: bool
+    error_type: str | None
+    vetoed: bool
+
+
+class _RefreshOutcome(NamedTuple):
+    """What the derived-relation refresh step of an ``extraction_complete`` decided."""
+
+    ok: bool
+    error_type: str | None
+    durable_handoff_failed: bool
+
+
+async def _purge_for_extraction(data: dict[str, Any], data_type: str) -> _PurgeOutcome:
+    """Purge stale rows for ``data_type``, or record a veto instead, before the terminal signal is recorded."""
+    # Purge stale rows from prior extractions, unless a record of this type is in the
+    # DLQ: it was never upserted, so its row's updated_at was never refreshed and would
+    # otherwise look stale and get purged. The veto is written to the latch first, so it
+    # holds for a redelivery of this signal and can be counted across dumps.
+    purge_ok = True
+    purge_error_type: str | None = None
+    veto_reason = await purge_veto_reason(data_type, data)
+    purge_vetoed = veto_reason is not None
+    if purge_vetoed:
+        logger.warning(
+            "⚠️ Skipping stale row purge — some dump-present rows may not have been refreshed",
+            data_type=data_type,
+            reason=veto_reason,
+        )
+        purge_ok = await persist_purge_veto(data_type, data)
+        if purge_ok:
+            await start_seen_list(data_type, data.get("started_at", ""))
+        else:
+            purge_error_type = "purge_veto_unrecorded"
+    elif connection_pool is not None:
+        seen_veto: str | None = None
+        try:
+            record_counts = data.get("record_counts", {})
+            seen_veto = await purge_stale_rows(
+                data_type,
+                data.get("started_at", ""),
+                record_counts.get(data_type),
+            )
+        except Exception as purge_exc:
+            logger.error(
+                "❌ Purge failed, requeueing extraction_complete for a backed-off retry",
+                data_type=data_type,
+                error_type=type(purge_exc).__name__,
+                error=str(purge_exc),
+            )
+            purge_ok = False
+            purge_error_type = type(purge_exc).__name__
+        if seen_veto is not None:
+            # A seen list that is lost or short is recorded exactly like a dead-letter
+            # veto, so a redelivery stays vetoed and the consecutive-veto alert counts it.
+            # Then the list restarts, so the next extraction has an intact one.
+            purge_ok = await persist_purge_veto(data_type, data)
+            if purge_ok:
+                await start_seen_list(data_type, data.get("started_at", ""))
+            else:
+                purge_error_type = "purge_veto_unrecorded"
+    return _PurgeOutcome(purge_ok, purge_error_type, purge_vetoed)
+
+
+async def _commit_durable_signal(data: dict[str, Any], data_type: str) -> bool:
+    """Commit the durable terminal signal and its job; ``False`` when the commit failed."""
+    try:
+        admission = write_admission
+        if admission is None:
+            raise DatabaseUnavailableError("Write admission not initialized")
+        async with admission.slot():
+            durable = await record_durable_signal(connection_pool, data.get("version"), data_type, DATA_TYPES)
+        logger.info(
+            "✅ Derived-refresh signal durably committed before acknowledgement",
+            version=durable.version,
+            generation=durable.generation,
+            scheduled=durable.scheduled,
+            superseded=durable.superseded,
+            received=sorted(durable.signals),
+            closed=list(durable.closed),
+        )
+    except Exception as refresh_exc:
+        logger.error(
+            "❌ Durable signal/job commit failed — requeueing terminal signal",
+            data_type=data_type,
+            error_type=type(refresh_exc).__name__,
+        )
+        return False
+    return True
+
+
+async def _refresh_inline(data: dict[str, Any], data_type: str, pool: AsyncPostgreSQLPool, latch_relation: LatchRelation) -> tuple[bool, str | None]:
+    """Record the extraction signal and run the derived pass inline; ``(ok, error_type)``."""
+    global derived_relation_refresh_last_refused
+
+    refresh_ok = True
+    refresh_error_type: str | None = None
+    async with derived_refresh_lock:
+        try:
+            version = extraction_latch_key(data)
+            if version is None:
+                # No version and no started_at. Every such dump would land on one
+                # latch row, the first would stamp it refreshed, and every dump
+                # after it would read as already done and silently never refresh.
+                # Nothing can tell them apart, so nothing is recorded.
+                derived_relation_refresh_last_refused = {
+                    "at": datetime.now(UTC).isoformat(),
+                    "data_type": data_type,
+                    "reason": "extraction_complete named no extraction (no version, no started_at)",
+                }
+                logger.error(
+                    "❌ extraction_complete names no extraction (no version, no started_at) — "
+                    "recording no signal and refreshing no derived relations",
+                    data_type=data_type,
+                )
+                raise _UnnamedExtraction
+            admission = write_admission
+            if admission is None:
+                raise DatabaseUnavailableError("Write admission not initialized")
+            async with admission.slot():
+                latch = await record_extraction_signal(pool, latch_relation, version, data_type)
+                if latch.should_refresh(DATA_TYPES):
+                    await refresh_derived_relations(pool, logger, version, latch_relation)
+            if latch.already_refreshed:
+                logger.info(
+                    "✅ Derived relations were already refreshed for this extraction",
+                    data_type=data_type,
+                    version=version,
+                )
+            elif latch.superseded:
+                logger.warning(
+                    "⏭️ Ignoring a straggler extraction_complete — a later extraction has started",
+                    data_type=data_type,
+                    version=version,
+                )
+            else:
+                logger.info(
+                    "⏳ Deferring the derived-relation refresh until every data type completes",
+                    data_type=data_type,
+                    version=version,
+                    received=sorted(latch.signals),
+                    pending=latch.pending(DATA_TYPES),
+                )
+        except _UnnamedExtraction:
+            # Already logged. The delivery is still terminal: the purge ran and
+            # this type is complete, and requeueing would only redeliver a
+            # message that can never gain a version.
+            pass
+        except Exception as refresh_exc:
+            logger.error(
+                "❌ Derived-relation refresh failed, requeueing extraction_complete for a backed-off retry",
+                data_type=data_type,
+                error_type=type(refresh_exc).__name__,
+                error=str(refresh_exc),
+            )
+            refresh_ok = False
+            refresh_error_type = type(refresh_exc).__name__
+    return refresh_ok, refresh_error_type
+
+
+async def _refresh_for_extraction(data: dict[str, Any], data_type: str, purge: _PurgeOutcome) -> _RefreshOutcome:
+    """Record the terminal signal, durably or inline, only after this type's purge succeeded."""
+    # Record the terminal signal only after this type's purge. Durable mode
+    # commits the fourth signal and a scheduled job before ack; its worker
+    # then runs the entire derived pass in a separate fenced transaction.
+    # Explicit inline rollback still runs that pass before ack and nacks on
+    # failure. Both paths use the same latch and refresh implementation.
+    if purge.ok and durable_refresh_active:
+        if connection_pool is None or not durable_refresh_ready:
+            logger.error("❌ Durable refresh schema unavailable — requeueing terminal signal", data_type=data_type)
+            return _RefreshOutcome(False, None, True)
+        if not await _commit_durable_signal(data, data_type):
+            return _RefreshOutcome(False, None, True)
+    elif purge.ok and connection_pool is not None and extraction_latch is None:
+        logger.warning(
+            "⚠️ Skipping the derived-relation refresh — no extraction latch relation is declared",
+            data_type=data_type,
+        )
+    elif purge.ok and connection_pool is not None and extraction_latch is not None:
+        ok, error_type = await _refresh_inline(data, data_type, connection_pool, extraction_latch)
+        return _RefreshOutcome(ok, error_type, False)
+    return _RefreshOutcome(True, None, False)
+
+
+async def _settle_extraction_complete(
+    message: AbstractIncomingMessage,
+    data: dict[str, Any],
+    data_type: str,
+    record_terminal: TerminalRecorder,
+    purge: _PurgeOutcome,
+    refresh: _RefreshOutcome,
+) -> None:
+    """Ack the marker once purge and refresh both held; otherwise pause for a backed-off retry."""
+    if purge.ok and refresh.ok:
+        # extraction_complete is this type's terminal signal, so it must also
+        # (re-)mark the type complete. completed_files is otherwise written
+        # only by file_complete and ERASED by _recover_consumers for any type
+        # whose queue still holds messages — and when the only pending message
+        # IS this signal, nothing ever restored the flag. The service then
+        # logged "Stalled consumers detected" at ERROR every 30s forever,
+        # check_all_consumers_idle() could never return True, and the
+        # connection plus four idle consumers were held open until restart.
+        # A plain restart between the file_complete ack and this delivery
+        # reaches the same terminal state.
+        completed_files.add(data_type)
+        extraction_signalled.add(data_type)
+
+        # Re-arm cancellation: the file_complete that originally scheduled it
+        # was consumed in an earlier session or before recovery.
+        if CONSUMER_CANCEL_DELAY > 0 and data_type in queues:
+            await schedule_consumer_cancellation(data_type, queues[data_type])
+
+        await message.ack()
+        clear_terminal_retry(data_type)
+        # Only now is this process's flag spent; the latch and the DLQ still hold. Cleared any earlier, a failed commit or ack
+        # would redeliver this signal with the veto gone, and it would purge rows
+        # whose records are still in the DLQ.
+        if purge.vetoed and batch_processor is not None:
+            batch_processor.reset_dlq_nacks(data_type)
+        # After the signal commits, because a clean run counts only once it is recorded.
+        await report_purge_vetoes(data_type)
+        record_terminal("processed")
+    else:
+        if refresh.durable_handoff_failed and not await pause_durable_consumers(data_type, ordered_version(data.get("version"))):
+            # Cancellation was not confirmed. Closing its channel
+            # requeues once; if closure also failed, recovery keeps
+            # trying while this delivery remains unsettled.
+            record_terminal("failed", "durable_consumer_pause_failed")
+            return
+        if refresh.durable_handoff_failed:
+            # Every consumer is already paused, so this nack cannot hot-loop.
+            await message.nack(requeue=True)
+        elif not purge.ok:
+            await pause_for_terminal_retry(data_type, message, "purge", purge.error_type or "purge_failed")
+        else:
+            await pause_for_terminal_retry(data_type, message, "refresh", refresh.error_type or "refresh_failed")
+        record_terminal("failed", "purge_failed" if not purge.ok else "refresh_failed")
+
+
 async def _handle_extraction_complete(
     message: AbstractIncomingMessage,
     data: dict[str, Any],
     data_type: str,
-    record_terminal: Callable[[str, str | None], None],
+    record_terminal: TerminalRecorder,
 ) -> None:
     """Settle an ``extraction_complete`` marker: flush, validate, purge, refresh, then ack or retry.
 
@@ -1873,202 +2119,9 @@ async def _handle_extraction_complete(
         clear_terminal_retry(data_type)
         return
 
-    # Purge stale rows from prior extractions, unless a record of this type is in the
-    # DLQ: it was never upserted, so its row's updated_at was never refreshed and would
-    # otherwise look stale and get purged. The veto is written to the latch first, so it
-    # holds for a redelivery of this signal and can be counted across dumps.
-    purge_ok = True
-    purge_error_type: str | None = None
-    veto_reason = await purge_veto_reason(data_type, data)
-    purge_vetoed = veto_reason is not None
-    if purge_vetoed:
-        logger.warning(
-            "⚠️ Skipping stale row purge — some dump-present rows may not have been refreshed",
-            data_type=data_type,
-            reason=veto_reason,
-        )
-        purge_ok = await persist_purge_veto(data_type, data)
-        if purge_ok:
-            await start_seen_list(data_type, data.get("started_at", ""))
-        else:
-            purge_error_type = "purge_veto_unrecorded"
-    elif connection_pool is not None:
-        seen_veto: str | None = None
-        try:
-            record_counts = data.get("record_counts", {})
-            seen_veto = await purge_stale_rows(
-                data_type,
-                data.get("started_at", ""),
-                record_counts.get(data_type),
-            )
-        except Exception as purge_exc:
-            logger.error(
-                "❌ Purge failed, requeueing extraction_complete for a backed-off retry",
-                data_type=data_type,
-                error_type=type(purge_exc).__name__,
-                error=str(purge_exc),
-            )
-            purge_ok = False
-            purge_error_type = type(purge_exc).__name__
-        if seen_veto is not None:
-            # A seen list that is lost or short is recorded exactly like a dead-letter
-            # veto, so a redelivery stays vetoed and the consecutive-veto alert counts it.
-            # Then the list restarts, so the next extraction has an intact one.
-            purge_ok = await persist_purge_veto(data_type, data)
-            if purge_ok:
-                await start_seen_list(data_type, data.get("started_at", ""))
-            else:
-                purge_error_type = "purge_veto_unrecorded"
-
-    # Record the terminal signal only after this type's purge. Durable mode
-    # commits the fourth signal and a scheduled job before ack; its worker
-    # then runs the entire derived pass in a separate fenced transaction.
-    # Explicit inline rollback still runs that pass before ack and nacks on
-    # failure. Both paths use the same latch and refresh implementation.
-    refresh_ok = True
-    refresh_error_type: str | None = None
-    durable_handoff_failed = False
-    if purge_ok and durable_refresh_active:
-        if connection_pool is None or not durable_refresh_ready:
-            logger.error("❌ Durable refresh schema unavailable — requeueing terminal signal", data_type=data_type)
-            refresh_ok = False
-            durable_handoff_failed = True
-        else:
-            try:
-                admission = write_admission
-                if admission is None:
-                    raise DatabaseUnavailableError("Write admission not initialized")
-                async with admission.slot():
-                    durable = await record_durable_signal(connection_pool, data.get("version"), data_type, DATA_TYPES)
-                logger.info(
-                    "✅ Derived-refresh signal durably committed before acknowledgement",
-                    version=durable.version,
-                    generation=durable.generation,
-                    scheduled=durable.scheduled,
-                    superseded=durable.superseded,
-                    received=sorted(durable.signals),
-                    closed=list(durable.closed),
-                )
-            except Exception as refresh_exc:
-                logger.error(
-                    "❌ Durable signal/job commit failed — requeueing terminal signal",
-                    data_type=data_type,
-                    error_type=type(refresh_exc).__name__,
-                )
-                refresh_ok = False
-                durable_handoff_failed = True
-    elif purge_ok and connection_pool is not None and extraction_latch is None:
-        logger.warning(
-            "⚠️ Skipping the derived-relation refresh — no extraction latch relation is declared",
-            data_type=data_type,
-        )
-    elif purge_ok and connection_pool is not None and extraction_latch is not None:
-        async with derived_refresh_lock:
-            try:
-                version = extraction_latch_key(data)
-                if version is None:
-                    # No version and no started_at. Every such dump would land on one
-                    # latch row, the first would stamp it refreshed, and every dump
-                    # after it would read as already done and silently never refresh.
-                    # Nothing can tell them apart, so nothing is recorded.
-                    derived_relation_refresh_last_refused = {
-                        "at": datetime.now(UTC).isoformat(),
-                        "data_type": data_type,
-                        "reason": "extraction_complete named no extraction (no version, no started_at)",
-                    }
-                    logger.error(
-                        "❌ extraction_complete names no extraction (no version, no started_at) — "
-                        "recording no signal and refreshing no derived relations",
-                        data_type=data_type,
-                    )
-                    raise _UnnamedExtraction
-                admission = write_admission
-                if admission is None:
-                    raise DatabaseUnavailableError("Write admission not initialized")
-                async with admission.slot():
-                    latch = await record_extraction_signal(connection_pool, extraction_latch, version, data_type)
-                    if latch.should_refresh(DATA_TYPES):
-                        await refresh_derived_relations(connection_pool, logger, version, extraction_latch)
-                if latch.already_refreshed:
-                    logger.info(
-                        "✅ Derived relations were already refreshed for this extraction",
-                        data_type=data_type,
-                        version=version,
-                    )
-                elif latch.superseded:
-                    logger.warning(
-                        "⏭️ Ignoring a straggler extraction_complete — a later extraction has started",
-                        data_type=data_type,
-                        version=version,
-                    )
-                else:
-                    logger.info(
-                        "⏳ Deferring the derived-relation refresh until every data type completes",
-                        data_type=data_type,
-                        version=version,
-                        received=sorted(latch.signals),
-                        pending=latch.pending(DATA_TYPES),
-                    )
-            except _UnnamedExtraction:
-                # Already logged. The delivery is still terminal: the purge ran and
-                # this type is complete, and requeueing would only redeliver a
-                # message that can never gain a version.
-                pass
-            except Exception as refresh_exc:
-                logger.error(
-                    "❌ Derived-relation refresh failed, requeueing extraction_complete for a backed-off retry",
-                    data_type=data_type,
-                    error_type=type(refresh_exc).__name__,
-                    error=str(refresh_exc),
-                )
-                refresh_ok = False
-                refresh_error_type = type(refresh_exc).__name__
-    # ── end gm-discogs-sql-loader-2eg.3 ──────────────────────────────
-
-    if purge_ok and refresh_ok:
-        # extraction_complete is this type's terminal signal, so it must also
-        # (re-)mark the type complete. completed_files is otherwise written
-        # only by file_complete and ERASED by _recover_consumers for any type
-        # whose queue still holds messages — and when the only pending message
-        # IS this signal, nothing ever restored the flag. The service then
-        # logged "Stalled consumers detected" at ERROR every 30s forever,
-        # check_all_consumers_idle() could never return True, and the
-        # connection plus four idle consumers were held open until restart.
-        # A plain restart between the file_complete ack and this delivery
-        # reaches the same terminal state.
-        completed_files.add(data_type)
-        extraction_signalled.add(data_type)
-
-        # Re-arm cancellation: the file_complete that originally scheduled it
-        # was consumed in an earlier session or before recovery.
-        if CONSUMER_CANCEL_DELAY > 0 and data_type in queues:
-            await schedule_consumer_cancellation(data_type, queues[data_type])
-
-        await message.ack()
-        clear_terminal_retry(data_type)
-        # Only now is this process's flag spent; the latch and the DLQ still hold. Cleared any earlier, a failed commit or ack
-        # would redeliver this signal with the veto gone, and it would purge rows
-        # whose records are still in the DLQ.
-        if purge_vetoed and batch_processor is not None:
-            batch_processor.reset_dlq_nacks(data_type)
-        # After the signal commits, because a clean run counts only once it is recorded.
-        await report_purge_vetoes(data_type)
-        record_terminal("processed")
-    else:
-        if durable_handoff_failed and not await pause_durable_consumers(data_type, ordered_version(data.get("version"))):
-            # Cancellation was not confirmed. Closing its channel
-            # requeues once; if closure also failed, recovery keeps
-            # trying while this delivery remains unsettled.
-            record_terminal("failed", "durable_consumer_pause_failed")
-            return
-        if durable_handoff_failed:
-            # Every consumer is already paused, so this nack cannot hot-loop.
-            await message.nack(requeue=True)
-        elif not purge_ok:
-            await pause_for_terminal_retry(data_type, message, "purge", purge_error_type or "purge_failed")
-        else:
-            await pause_for_terminal_retry(data_type, message, "refresh", refresh_error_type or "refresh_failed")
-        record_terminal("failed", "purge_failed" if not purge_ok else "refresh_failed")
+    purge = await _purge_for_extraction(data, data_type)
+    refresh = await _refresh_for_extraction(data, data_type, purge)
+    await _settle_extraction_complete(message, data, data_type, record_terminal, purge, refresh)
 
 
 async def _process_data_message(message: AbstractIncomingMessage, data_type: str, span: Any) -> None:
