@@ -251,6 +251,9 @@ class PostgreSQLBatchObserver:
                 data_type=key,
                 attempt=attempt,
                 backoff_seconds=round(delay_s, 3),
+                error_type=type(state.error).__name__ if state.error is not None else None,
+                sqlstate=getattr(state.error, "sqlstate", None),
+                record_ids=state.record_ids[:10],
             )
         else:
             logger.warning(
