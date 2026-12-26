@@ -228,6 +228,10 @@ print('DRAINED', file=sys.stderr, flush=True)
     assert "Received signal" in stdout
 
 
+# Upper bound that only stops a genuine deadlock; assertions never depend on it elapsing.
+_HANG_GUARD = 30.0
+
+
 async def _hanging_close() -> None:
     await asyncio.Event().wait()
 
@@ -301,7 +305,7 @@ async def test_partial_registration_retains_failed_cleanup_and_retries(hang: boo
         patch.object(service, "rabbitmq_manager", manager),
         patch.object(service.telemetry, "record_consumer_stopped") as stopped,
     ):
-        await asyncio.wait_for(service._recover_consumers(), timeout=0.2)
+        await asyncio.wait_for(service._recover_consumers(), timeout=_HANG_GUARD)
         assert service.active_connection is connection
         assert service.active_channel is channel
         assert service.queues["artists"] is registered_queue
@@ -312,9 +316,12 @@ async def test_partial_registration_retains_failed_cleanup_and_retries(hang: boo
         # The checker must keep retrying even though a tag and transport remain.
         with patch.object(service, "STUCK_CHECK_INTERVAL", 0):
             checker = asyncio.create_task(service.periodic_queue_checker())
-            await asyncio.sleep(0.03)
+            # Wait on observed retries, not wall-clock time: the checker must attempt cleanup again.
+            baseline = channel.close.await_count
+            while channel.close.await_count <= baseline:
+                await asyncio.sleep(0)
             service.shutdown_requested = True
-            await asyncio.wait_for(checker, timeout=0.2)
+            await asyncio.wait_for(checker, timeout=_HANG_GUARD)
         assert service.consumer_tags == {"artists": "new-artists"}
         manager.connect.assert_awaited_once()
 
