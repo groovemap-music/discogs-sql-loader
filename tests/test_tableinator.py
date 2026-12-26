@@ -237,7 +237,7 @@ class TestOnDataMessage:
         release = asyncio.Event()
 
         class BlockingPersistence:
-            async def persist_record(self, _data_type: str, _data_id: str, _data: dict[str, Any]) -> str:
+            async def persist_record(self, _data_type: str, _data_id: str, _data: dict[str, Any], **_kwargs: Any) -> str:
                 nonlocal active, peak
                 active += 1
                 peak = max(peak, active)
@@ -283,7 +283,7 @@ class TestOnDataMessage:
         block_first = asyncio.Event()
 
         class Persistence:
-            async def persist_record(self, _data_type: str, data_id: str, _data: dict[str, Any]) -> str:
+            async def persist_record(self, _data_type: str, data_id: str, _data: dict[str, Any], **_kwargs: Any) -> str:
                 nonlocal active
                 active += 1
                 try:
@@ -562,7 +562,8 @@ class TestOnDataMessage:
             patch.dict("os.environ", {"STARTUP_DELAY": "0"}),
             pytest.raises(service.StartupFailure, match="previous PostgreSQL writer lifespan"),
         ):
-            config_type.from_env.return_value = MagicMock()
+            # The pool size is validated before the start-up delay now, so it must be a real number.
+            config_type.from_env.return_value = MagicMock(postgres_pool_max_size=12)
             await service.main()
 
     @pytest.mark.asyncio
@@ -1106,7 +1107,7 @@ class TestMain:
                     await task
 
         mock_setup_telemetry.assert_called_once_with("tableinator")
-        mock_shutdown_telemetry.assert_called_once_with()
+        mock_shutdown_telemetry.assert_called_once()
         assert mock_record_consumer_started.call_count == 4  # one per DATA_TYPES entry
         assert report_purge_vetoes.await_count == 4  # the startup re-read, one per DATA_TYPES entry
 
@@ -1689,6 +1690,46 @@ class TestOnDataMessageExtended:
         mock_message.nack.assert_called_once_with(requeue=False)
 
     @pytest.mark.asyncio
+    @patch("tableinator.tableinator.shutdown_requested", False)
+    async def test_missing_id_logs_keys_and_size_not_values(self) -> None:
+        """A record with no id is logged by shape, never by content."""
+        from structlog.testing import capture_logs
+
+        mock_message = AsyncMock(spec=AbstractIncomingMessage)
+        payload = {"sha256": "e" * 64, "title": "UNIQUE-VALUE-7f3a", **{f"k{i:02d}": "v" for i in range(30)}}
+        mock_message.body = json.dumps(payload).encode()
+        mock_message.routing_key = "releases"
+
+        with capture_logs() as logs:
+            await on_data_message(mock_message, "releases")
+
+        mock_message.nack.assert_called_once_with(requeue=False)
+        (entry,) = [e for e in logs if "missing 'id'" in e["event"]]
+        assert entry["payload_bytes"] == len(mock_message.body)
+        assert entry["payload_key_count"] == 32
+        assert len(entry["payload_keys"]) == 20
+        assert entry["payload_keys"] == sorted(entry["payload_keys"])
+        assert entry["sha256"] == "e" * 64
+        assert "data" not in entry
+        assert "UNIQUE-VALUE-7f3a" not in repr(logs)
+
+    @pytest.mark.asyncio
+    @patch("tableinator.tableinator.shutdown_requested", False)
+    async def test_parse_failure_logs_no_body_content(self) -> None:
+        """An undecodable body is described by class and size only."""
+        from structlog.testing import capture_logs
+
+        mock_message = AsyncMock(spec=AbstractIncomingMessage)
+        mock_message.body = b'{"title": "UNIQUE-VALUE-9c1d", broken'
+        mock_message.routing_key = "releases"
+
+        with capture_logs() as logs:
+            await on_data_message(mock_message, "releases")
+
+        mock_message.nack.assert_called_once_with(requeue=False)
+        assert "UNIQUE-VALUE-9c1d" not in repr(logs)
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("bad_id", [None, ""])
     @patch("tableinator.tableinator.shutdown_requested", False)
     async def test_handles_falsy_id_field(self, bad_id: str | None) -> None:
@@ -1716,6 +1757,35 @@ class TestOnDataMessageExtended:
         mock_message.ack.assert_not_called()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("batch_mode", [False, True])
+    @pytest.mark.parametrize("bad_id", [4242, 4242.0, True, ["4242"], {"id": "4242"}])
+    @patch("tableinator.tableinator.shutdown_requested", False)
+    async def test_a_non_string_id_is_dead_lettered_not_written(self, bad_id: object, batch_mode: bool) -> None:
+        """`{"id": 4242}` reached SQL as `varchar = smallint`, an UndefinedFunction the shared
+        classifier calls transient: the record was held and requeued for about 25 hours, and every
+        record of its type behind it waited. It is invalid input, so it goes straight to the DLQ."""
+        mock_message = AsyncMock(spec=AbstractIncomingMessage)
+        mock_message.body = json.dumps({"id": bad_id, "title": "Bad Master"}).encode()
+        mock_message.routing_key = "masters"
+        mock_batch = MagicMock()
+        mock_batch.add_message = AsyncMock()
+        persistence = MagicMock()
+
+        with (
+            patch("tableinator.tableinator.logger"),
+            patch("tableinator.tableinator.BATCH_MODE", batch_mode),
+            patch("tableinator.tableinator.batch_processor", mock_batch),
+            patch("tableinator.tableinator.connection_pool", MagicMock()),
+            patch("tableinator.tableinator.record_persistence", persistence),
+        ):
+            await on_data_message(mock_message, "masters")
+
+        mock_message.nack.assert_called_once_with(requeue=False)
+        mock_message.ack.assert_not_called()
+        mock_batch.add_message.assert_not_awaited()
+        persistence.assert_not_called()
+
+    @pytest.mark.asyncio
     @patch("tableinator.tableinator.shutdown_requested", False)
     async def test_handles_no_connection_pool(self) -> None:
         """Test handling when connection pool is not initialized."""
@@ -1724,7 +1794,7 @@ class TestOnDataMessageExtended:
         tableinator.tableinator.connection_pool = None
 
         mock_message = AsyncMock(spec=AbstractIncomingMessage)
-        valid_data = {"id": "123", "name": "Test Artist"}
+        valid_data = {"id": "123", "name": "Test Artist", "sha256": "h"}
         mock_message.body = json.dumps(valid_data).encode()
         mock_message.routing_key = "artists"
 
@@ -4231,24 +4301,32 @@ class TestCoverageGaps:
             assert result["timestamp"].endswith("+00:00")
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("batch_mode", [False, True])
+    @pytest.mark.parametrize("extra", [{}, {"sha256": ""}, {"sha256": None}, {"sha256": 7}])
     @patch("tableinator.tableinator.shutdown_requested", False)
-    async def test_sha256_defaults_to_empty_string_in_batch_mode(self) -> None:
-        """Test data without sha256 field processed in batch mode (line 675)."""
+    async def test_a_record_without_a_usable_hash_is_dead_lettered_not_written(self, extra: dict[str, Any], batch_mode: bool) -> None:
+        """A missing hash was stored as '' and matched the next hashless version, so a changed
+        record was acked as unchanged and its row froze. It is invalid input: DLQ, no write."""
         mock_message = AsyncMock(spec=AbstractIncomingMessage)
-        mock_batch = AsyncMock()
-        # Message without sha256 field
-        data = {"id": "123", "name": "Test Artist"}
-        mock_message.body = json.dumps(data).encode()
+        mock_message.body = json.dumps({"id": "3001", "name": "no-hash v1", **extra}).encode()
+        mock_message.routing_key = "labels"
+        mock_batch = MagicMock()
+        mock_batch.add_message = AsyncMock()
+        persistence = MagicMock()
 
         with (
             patch("tableinator.tableinator.logger"),
-            patch("tableinator.tableinator.BATCH_MODE", True),
+            patch("tableinator.tableinator.BATCH_MODE", batch_mode),
             patch("tableinator.tableinator.batch_processor", mock_batch),
+            patch("tableinator.tableinator.connection_pool", MagicMock()),
+            patch("tableinator.tableinator.record_persistence", persistence),
         ):
-            await on_data_message(mock_message, "artists")
+            await on_data_message(mock_message, "labels")
 
-        # Should delegate to batch processor without error
-        mock_batch.add_message.assert_called_once()
+        mock_message.nack.assert_called_once_with(requeue=False)
+        mock_message.ack.assert_not_called()
+        mock_batch.add_message.assert_not_awaited()
+        persistence.assert_not_called()
 
 
 class TestMainFullRun:

@@ -29,7 +29,11 @@ Each name maps directly to one public PostgreSQL table:
 | `masters` | Discogs master ID | `hash`, `data_id`, `data`, `gm_item_id`, `updated_at` |
 | `releases` | Discogs release ID | `hash`, `data_id`, `data`, `media`, `gm_item_id`, `updated_at` |
 
-`data` preserves the complete normalized event payload as JSONB. `hash` is the
+Once `database-schema` declares it, each table also carries `dump_version` (see
+[Record ordering](#record-ordering)).
+
+`data` preserves the complete normalized event payload as JSONB, except the envelope's
+`dump_version`, which is never stored in it. `hash` is the
 producer-supplied SHA-256 value used to avoid rewriting an unchanged document.
 `updated_at` is refreshed for every inserted or changed record. In `touch` and `shadow` mode it
 is also refreshed on hash-unchanged records so terminal cleanup can distinguish rows observed
@@ -63,7 +67,7 @@ Neo4j projection. All of these relations are created and migrated by `database-s
 
 ## Reload seen lists
 
-database-schema's `reload_seen_lists` (gm-database-schema-uw6d) declares the `loader_seen`
+database-schema's `reload_seen_lists` declares the `loader_seen`
 schema: one unlogged, index-free list per Discogs table (`loader_seen.discogs_artists`,
 `_labels`, `_masters`, `_releases`, keyed by `data_id`), the unlogged registry
 `loader_seen.lists`, and the functions `start`, `intact`, `status`, `discogs_<type>_stale` and
@@ -113,6 +117,38 @@ The table, the column, and its index remain owned by `database-schema`; the alia
 `catalog_items` and `provider_aliases` are owned there too and read through the shared
 `groovemap-runtime` implementation rather than any SQL in this repository.
 
+## Record ordering
+
+A record can arrive after a newer record for the same id: a dead letter replayed once the
+next dump has loaded, or a redelivery. The hash gate compares content, not age, so on its own
+the upsert would write the older payload over the newer row and refresh its `updated_at`.
+
+The producer stamps each data record with `dump_version`, the dump's `YYYYMMDD` version
+(optional and additive in catalog-events v1). Each entity row stores the version of the dump
+that last changed it, and:
+
+- A record older than the stored row writes nothing: not the row, its `updated_at`, its graph
+  rows, its aliases or its seen-list entry. Its delivery is acknowledged with the outcome
+  `superseded` and the log line `Skipped records older than the stored row` (batch) or
+  `Skipped a record older than the stored row` (single record).
+- Both paths repeat the test in the upsert's `ON CONFLICT ... DO UPDATE ... WHERE`, so a row a
+  concurrent write gave a newer version is never replaced, and the batch path writes nothing
+  else for a record the upsert refused.
+- Within one batch, two deliveries of one id keep the newer dump's, and between equal versions
+  the later arrival, as before.
+- The version is not part of the hash gate. An unchanged record writes no version, so a row
+  keeps the version of its last change, and every dump since then carried the same content. A
+  versionless row (written before the column or the producer field existed) is given the
+  record's version once, the way a NULL `media` or `gm_item_id` is backfilled.
+- Only a real `YYYYMMDD` date orders a record, compared as bytes (`COLLATE "C"`). A record
+  without one never replaces a versioned row: it predates the producer stamping versions. A
+  versionless row takes any record.
+
+The column belongs to `database-schema`, and this service issues no DDL. At startup it reads
+the catalog for a `text` `dump_version` on all four tables. Until every table has one, it logs
+`Out-of-order guard disabled`, names no such column in any statement, and a record older than
+the stored row still replaces it. With the column it logs `Out-of-order guard enabled`.
+
 ## Identifier aliases
 
 A release event carries a canonical `identifiers` block beside its `data`
@@ -155,6 +191,8 @@ The minting rule:
 - Non-batch mode preserves the same hash-gated update, media-backfill, native-identity,
   and identifier-alias behavior, resolving and attaching its aliases on the connection
   that performs the upsert.
+- With `dump_version` declared, neither path lets a record replace a row from a newer dump
+  (see [Record ordering](#record-ordering)).
 - `file_complete` drains the pending batch for its entity before acknowledgement.
 - `extraction_complete` can delete rows whose `updated_at` predates the extraction,
   but only when no record for that entity was dead-lettered and the configured

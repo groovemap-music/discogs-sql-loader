@@ -1,11 +1,11 @@
 # SQL write-path throughput audit
 
-Bead `gm-discogs-sql-loader-7qar`, 2026-11-04. Read-only audit: no production code changed,
-nothing was written on lux. Audited commit `b4fbf55` (v0.4.1 plus the shared classifier).
+Dated 2026-11-04. Read-only audit: no production code changed,
+nothing was written on the reference deployment. Audited commit `b4fbf55` (v0.4.1 plus the shared classifier).
 
 ## Summary
 
-On lux the loader writes about 2 M releases/hour, so the 19.6 M-release load needs about
+On the reference deployment the loader writes about 2 M releases/hour, so the 19.6 M-release load needs about
 **10 hours** of SQL time. Measured on a disposable PostgreSQL, three changes explain
 almost all of the avoidable time:
 
@@ -18,7 +18,7 @@ almost all of the avoidable time:
 Together #1 + #2 are **3.3x** and #1 + #2 + #3 are **5.6x** over the baseline at the same
 worker count. Smaller items follow in the ranked list.
 
-**Partial data.** Postgres on lux holds 3.97 M of 19.6 M releases, so every number here
+**Partial data.** Postgres on the reference deployment holds 3.97 M of 19.6 M releases, so every number here
 is a lower bound for the full load. My runs start from an empty schema and cover 0 to 10 k
 releases. See [Scaling to the full row counts](#scaling-to-the-full-row-counts).
 
@@ -35,7 +35,7 @@ releases. See [Scaling to the full row counts](#scaling-to-the-full-row-counts).
   credits, 0-4 companies, 4-16 tracks with credits on about 30%, and 1-3 identifier aliases
   (about 5% drawn from a shared catalogue-number pool, to produce alias conflicts). Entity
   popularity is Zipf-distributed so vertex conflicts occur.
-  The data is synthetic, so **absolute rates are not comparable to lux**; only ratios
+  The data is synthetic, so **absolute rates are not comparable to the reference deployment**; only ratios
   between variants are meaningful.
 - Per-statement times come from `pg_stat_statements` (server execution time) and
   `pg_current_wal_lsn()` deltas. Wall time is client-side per run.
@@ -74,7 +74,7 @@ round trips and per-row bind/execute overhead of about 230 000 row executions.
 100 000 varied roles (the statement-level cost above is that plus three index inserts).
 A stored generated column is computed for every row offered to `INSERT`, including rows
 that then hit `ON CONFLICT DO NOTHING`, and a few thousand distinct role strings account
-for nearly all credits, so the same answer is recomputed millions of times. At lux
+for nearly all credits, so the same answer is recomputed millions of times. At the reference deployment
 scale this is the largest single cost.
 
 Alias and identity cost, as asked in the bead: `resolve_aliases` is three statements per batch and
@@ -115,7 +115,7 @@ transaction per batch that poison isolation depends on.
    to 13.2 s (2.0x). Without them, two workers took 95 s against 85.6 s for one (no gain),
    so the extra connections are being spent on lock and CPU contention. The code's
    writer admission is `pool_max - 3` (9 with the default pool of 12); `docs/performance-guide.md`
-   says "at most two". Confirm the value on lux before changing anything.
+   says "at most two". Confirm the value on the reference deployment before changing anything.
 5. **Deadlock on shared vertex rows.** The first two-worker baseline run failed with
    `deadlock detected` on `graph.genre`: two concurrent batches insert the same vertex
    rows in different orders. Sorting each relation's rows before insert (also part of #2)
@@ -132,7 +132,7 @@ transaction per batch that poison isolation depends on.
 7. **WAL volume.** 243 MB per 10 k releases is 24 KB per release, or *estimate* about
    470 GB over 19.6 M releases. The figure is inflated by full-page images on a fresh
    database and did not move with #1-#3 (230-243 MB in every variant), so only fewer
-   or cheaper indexes (#6) reduce it. On lux, check `max_wal_size` and checkpoint
+   or cheaper indexes (#6) reduce it. On the reference deployment, check `max_wal_size` and checkpoint
    frequency during the load.
 8. **`synchronous_commit = off`: 85.6 s to 72.7 s (1.18x, within noise).** Not
    recommended. RabbitMQ acks after commit returns, so an unflushed commit can be lost
@@ -143,7 +143,7 @@ record), hash-gate `SELECT` and the three-statement resolve (under 1% combined).
 
 ## Target for the full load
 
-Today: about 2 M releases/hour on lux, so about **9.8 h** for 19.6 M releases, plus artists.
+Today: about 2 M releases/hour on the reference deployment, so about **9.8 h** for 19.6 M releases, plus artists.
 
 - **Target: 4 h or less for the release load**, a 2.5x speed-up. That needs #1 and #2
   (3.3x measured at 0-10 k rows; I discount it to 2.5x because the gap narrows once
@@ -158,7 +158,7 @@ upsert change should. Treat any artist estimate as unmeasured.
 
 ## Scaling to the full row counts
 
-Because lux is partly loaded, these runs only cover the early part of the curve.
+Because the reference deployment is partly loaded, these runs only cover the early part of the curve.
 
 | Cost | Behaviour as tables grow |
 | --- | --- |
@@ -181,7 +181,7 @@ Not filed here, as instructed.
 3. `discogs-sql-loader`: commit the batch-write benchmark harness (used here, not
    committed) as a reproducible script, with a 1 M-row scaling mode.
 4. `discogs-sql-loader` + `deployment`: batch-size sweep for the first load and the
-   writer admission value on lux (#3, #4), within the hold budget.
+   writer admission value on the reference deployment (#3, #4), within the hold budget.
 5. `database-schema` + `discogs-sql-loader`: measured decision on deferring secondary
    indexes and `person` trigram indexing during first load (#6, #7); include
    `max_wal_size` guidance.

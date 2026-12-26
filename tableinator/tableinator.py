@@ -6,9 +6,9 @@ import sys
 import time
 import uuid
 from asyncio import run
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 import structlog
 from common import (
@@ -36,6 +36,7 @@ from tableinator.batch_processor import (
     DEFAULT_MAX_HOLD_S,
     DEFAULT_MAX_REQUEUES,
     DEFAULT_MAX_WRITE_S,
+    DEFAULT_RETRY_UNHEALTHY_THRESHOLD,
     DEFAULT_STALL_S,
     BatchConfig,
     PostgreSQLBatchProcessor,
@@ -79,7 +80,8 @@ from tableinator.queue_names import (
 from tableinator.queue_names import (
     dead_letter_queue_name as catalog_dead_letter_queue_name,
 )
-from tableinator.record_persistence import PostgreSQLRecordPersistence
+from tableinator.record_persistence import PostgreSQLRecordPersistence, purge_input_defect
+from tableinator.record_version import probe_dump_version_columns, take_dump_version
 from tableinator.seen_list import (
     DEFAULT_KEEPER_INTERVAL_S,
     DEFAULT_MIN_FRACTION,
@@ -143,6 +145,116 @@ consumer_cancel_tasks: dict[str, asyncio.Task[None]] = {}  # {"artists": asyncio
 queues: dict[str, Any] = {}  # {"artists": queue_object, ...}
 CONSUMER_CANCEL_TIMEOUT = 5.0  # Bound cancel-ok and uncertain-channel recovery during completion/shutdown.
 consumer_cancellation_failed = False
+
+# Total time the teardown after SIGTERM may take. Docker sends SIGKILL after 10 s by default
+# (`stop_grace_period`), and telemetry still has to flush after this, so the default leaves 2 s.
+# Work that cannot finish inside it stays unacked and RabbitMQ redelivers it.
+SHUTDOWN_GRACE_MIN_S = 2.0
+SHUTDOWN_GRACE_MAX_S = 600.0
+# Kept back from the budget for closing RabbitMQ and the pool after the flush.
+SHUTDOWN_CLOSE_RESERVE_S = 2.0
+# Last slice of the budget, for flushing telemetry. shutdown_telemetry makes three flush/shutdown
+# calls, each given a third of this, so an unreachable collector cannot outlast the grace.
+SHUTDOWN_TELEMETRY_S = 1.5
+
+
+MAX_LOGGED_KEYS = 20
+
+
+def describe_payload(data: Any, body: bytes | str | None = None) -> dict[str, Any]:
+    """Describe a payload for a log line without echoing any of its values.
+
+    Returns the Python type, the sorted top-level keys (capped at MAX_LOGGED_KEYS, with a
+    count), the wire size in bytes and the content hash when it is a string. A release
+    payload is large and may hold anything, so the body itself never reaches the log.
+    """
+    description: dict[str, Any] = {"payload_type": type(data).__name__}
+    if body is not None:
+        description["payload_bytes"] = len(body.encode() if isinstance(body, str) else body)
+    if isinstance(data, dict):
+        keys = sorted(str(key) for key in data)
+        description["payload_keys"] = keys[:MAX_LOGGED_KEYS]
+        description["payload_key_count"] = len(keys)
+        sha256 = data.get("sha256")
+        if isinstance(sha256, str):
+            description["sha256"] = sha256[:64]
+    return description
+
+
+def parse_shutdown_grace_s(raw: str | None) -> float:
+    """Return the shutdown budget in seconds from ``SHUTDOWN_GRACE_S`` (default 8); reject nonsense."""
+    if raw is None or not raw.strip():
+        return 8.0
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ValueError(f"SHUTDOWN_GRACE_S={raw!r} is not a number") from None
+    if not SHUTDOWN_GRACE_MIN_S <= value <= SHUTDOWN_GRACE_MAX_S:
+        raise ValueError(f"SHUTDOWN_GRACE_S={value:g} must be between {SHUTDOWN_GRACE_MIN_S:g} and {SHUTDOWN_GRACE_MAX_S:g} seconds")
+    return value
+
+
+SHUTDOWN_GRACE_S = parse_shutdown_grace_s(os.environ.get("SHUTDOWN_GRACE_S"))
+
+
+# Absolute (monotonic) end of the stop grace for the shutdown in progress; None before one starts.
+shutdown_grace_deadline: float | None = None
+
+
+def begin_shutdown_clock() -> float:
+    """Fix and return the end of the stop grace, counted from the signal (or from now for an interrupt)."""
+    global shutdown_grace_deadline
+    anchor = shutdown_requested_at if shutdown_requested_at is not None else time.monotonic()
+    shutdown_grace_deadline = anchor + SHUTDOWN_GRACE_S
+    return shutdown_grace_deadline
+
+
+def reset_shutdown_clock() -> None:
+    global shutdown_grace_deadline, shutdown_requested_at
+    shutdown_grace_deadline = None
+    shutdown_requested_at = None
+
+
+def telemetry_timeout_s() -> float:
+    """Per-call timeout for ``shutdown_telemetry``: a third of the grace left, 0.1 s at least, 5 s at most."""
+    if shutdown_grace_deadline is None:
+        return 5.0
+    return min(5.0, max((shutdown_grace_deadline - time.monotonic()) / 3, 0.1))
+
+
+async def stop_task_within(task: asyncio.Task[Any], deadline: float, step: str) -> None:
+    """Cancel ``task`` and wait for it, but not past ``deadline``; a task that will not stop is left."""
+    task.cancel()
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        logger.error("❌ Shutdown budget spent; did not wait for task", step=step)
+        return
+    done, _ = await asyncio.wait({task}, timeout=remaining)
+    if not done:
+        logger.error("❌ Task did not stop within the shutdown budget; abandoned", step=step)
+    elif not task.cancelled():
+        task.exception()  # mark retrieved
+
+
+async def within_shutdown_deadline(awaitable: Any, deadline: float, step: str) -> Any:
+    """Await one teardown step for at most the time left before ``deadline`` (monotonic).
+
+    A step that does not finish is cancelled and logged; teardown goes on, so the process still exits
+    inside the stop grace. Returns the step's result, or None when it timed out.
+    """
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        if asyncio.iscoroutine(awaitable):
+            awaitable.close()
+        logger.error("❌ Shutdown budget spent; skipped step", step=step)
+        return None
+    try:
+        return await asyncio.wait_for(awaitable, timeout=remaining)
+    except TimeoutError:
+        logger.error("❌ Shutdown step exceeded the budget; abandoned", step=step, shutdown_grace_s=SHUTDOWN_GRACE_S)
+        return None
+
+
 # Tags missing from the delivery channel on the previous check; see consumers_lost_at_broker.
 suspected_lost_tags: set[str] = set()
 CONSUMER_CANCEL_DELAY = int(os.environ.get("CONSUMER_CANCEL_DELAY", "300"))  # Default 5 minutes
@@ -157,12 +269,36 @@ PURGE_MAX_DELETE_FRACTION = float(
     os.environ.get("PURGE_MAX_DELETE_FRACTION", "0.90")
 )  # Default 90% - refuse purges that would delete this share or more of a table
 
+# ── gm-discogs-sql-loader-1hjp: a terminal marker that fails ─────────────────
+# A nack does not spend x-delivery-limit, so an extraction_complete nacked back onto a queue
+# its consumer still holds is redelivered at once, purged again, and nacked again: thousands
+# of times a second, forever, with nothing dead-lettered. A marker that cannot be parsed is
+# refused to the DLQ (`purge_input_defect`). Any other failure of its purge (or of the inline
+# derived-relation refresh after it) cancels that one type's consumer, waits for cancel-ok, and
+# only then requeues the marker; the consumer comes back after a backoff that doubles per
+# consecutive failure, up to TERMINAL_RETRY_MAX_S. The durable handoff has its own, stricter
+# pause (`pause_durable_consumers`), which closes every type.
+TERMINAL_RETRY_BASE_S = float(os.environ.get("TERMINAL_RETRY_BASE_S", "5"))
+TERMINAL_RETRY_MAX_S = float(os.environ.get("TERMINAL_RETRY_MAX_S", "300"))
+# Consecutive terminal failures per type; cleared when the type's marker settles.
+terminal_retry_attempts: dict[str, int] = {}
+# When each paused type may be resubscribed, on the monotonic clock. Every resubscription path
+# honours it, so the stuck-state and parked-marker recoveries cannot undo the pause early.
+terminal_retry_resume_at: dict[str, float] = {}
+terminal_retry_tasks: dict[str, asyncio.Task[None]] = {}
+# The health payload's view of the pauses: stage, attempts, the wait, and the failure's type only.
+terminal_retry_health: dict[str, dict[str, Any]] = {}
+
 # ── gm-discogs-sql-loader-g77f: reload seen lists ────────────────────────────
 # How the loader proves a reload saw a row: touch (rewrite updated_at), shadow (touch and append
 # to the seen list, and log how the two purges compare), or seen (append only, purge from the
 # list). `main` resolves SEEN_LIST_MODE against the startup probe; until then, and in unit tests,
 # the loader touches. See tableinator.seen_list and docs/database-schema.md.
 seen_mode: SeenMode = SeenMode.TOUCH
+# gm-discogs-sql-loader-xiyf: the ordering guard. On once `probe_dump_version_columns` finds
+# `dump_version` on every entity table; until then, and in unit tests, a record older than the
+# stored row still replaces it. See tableinator.record_version.
+version_guard: bool = False
 seen_min_fraction: float = DEFAULT_MIN_FRACTION
 # How often the keeper re-opens a list whose registry row a PostgreSQL reset took with it.
 seen_keeper_interval: float = DEFAULT_KEEPER_INTERVAL_S
@@ -211,6 +347,8 @@ derived_refresh_lock = asyncio.Lock()
 # a reversible deployment rollback while the additive schema objects remain in place.
 durable_refresh_active = False
 durable_refresh_ready = False
+# Tables the last schema check found missing or incompatible; empty once it passes.
+schema_missing_tables: list[str] = []
 durable_refresh_health: dict[str, Any] = {"status": "starting"}
 durable_refresh_worker_task: asyncio.Task[None] | None = None
 durable_refresh_recovery_task: asyncio.Task[None] | None = None
@@ -259,6 +397,27 @@ delivery_channels: dict[str, Any] = {}
 connection_check_task: asyncio.Task[None] | None = None  # Background task for periodic queue checks
 
 
+def retry_loops() -> dict[str, dict[str, int]]:
+    """Per type, the consecutive terminal-marker nacks and batch retries that have reached the threshold."""
+    batch_retries = batch_processor.consecutive_retries() if batch_processor is not None else {}
+    loops: dict[str, dict[str, int]] = {}
+    for data_type in DATA_TYPES:
+        counts = {
+            "terminal_marker_nacks": terminal_retry_attempts.get(data_type, 0),
+            "batch_retries": batch_retries.get(data_type, 0),
+        }
+        if any(count >= RETRY_UNHEALTHY_THRESHOLD for count in counts.values()):
+            loops[data_type] = counts
+    return loops
+
+
+def not_consuming_message(missing_tables: list[str]) -> str:
+    """The one line that says why no consumer started: names tables only, never a DSN or credential."""
+    if not missing_tables:
+        return "Not consuming: the durable refresh state could not be verified. See the errors above."
+    return f"Not consuming: the database schema is missing. Apply database-schema, then restart. Missing or incompatible tables: {', '.join(missing_tables)}."
+
+
 def get_health_data() -> dict[str, Any]:
     """Get current health data for monitoring."""
     # Determine current task based on active consumers and recent activity
@@ -304,14 +463,25 @@ def get_health_data() -> dict[str, Any]:
         is_stuck
         or bool(stalled_batches)
         or consumer_cancellation_failed
+        or bool(retry_loops())
         or (durable_refresh_active and (not durable_refresh_ready or durable_refresh_health.get("status") == "degraded"))
     ):
         status = "unhealthy"
     else:
         status = "healthy"
 
+    # Say why, in the log's words: a bare 503 left an operator guessing at an empty database.
+    schema_problem: dict[str, Any] = {}
+    if durable_refresh_active and not durable_refresh_ready and schema_missing_tables:
+        schema_problem = {
+            "reason": "schema_missing",
+            "message": not_consuming_message(schema_missing_tables),
+            "missing_tables": list(schema_missing_tables),
+        }
+
     return {
         "status": status,
+        **schema_problem,
         "service": SERVICE_NAME,
         "current_task": active_task,
         "progress": current_progress,
@@ -324,6 +494,10 @@ def get_health_data() -> dict[str, Any]:
         "completed_files": list(completed_files),
         # Expected waits, not faults: types whose consumer is cancelled until their terminal marker arrives.
         "awaiting_extraction_complete": types_awaiting_marker(),
+        # Types whose terminal marker failed to purge or refresh, and whose consumer is paused until a backed-off retry.
+        "terminal_retry": {data_type: dict(state) for data_type, state in terminal_retry_health.items()},
+        # Types stuck in a retry loop (unhealthy): consecutive terminal-marker nacks and batch retries, past the threshold.
+        "retry_loops": retry_loops(),
         # A refresh that is silently not happening is the failure this field exists to surface.
         "derived_relation_refresh": ("degraded" if not durable_refresh_ready else str(durable_refresh_health.get("status", "starting")))
         if durable_refresh_active
@@ -354,6 +528,9 @@ BATCH_MAX_WRITE_S = float(os.environ.get("POSTGRES_BATCH_MAX_WRITE_S", str(DEFAU
 # Health turns unhealthy once a type's oldest delivery has waited this long with nothing settling. See
 # batch_processor.DEFAULT_STALL_S. It must stay below BATCH_MAX_HOLD_S, or a hold would never show.
 BATCH_STALL_S = float(os.environ.get("POSTGRES_BATCH_STALL_S", str(DEFAULT_STALL_S)))
+# Health turns unhealthy once a type's terminal marker has been nacked, or its batch retried, this many
+# times in a row without success. Unlike the stall bound it also catches a loop that keeps settling.
+RETRY_UNHEALTHY_THRESHOLD = max(1, int(os.environ.get("POSTGRES_HEALTH_RETRY_THRESHOLD", str(DEFAULT_RETRY_UNHEALTHY_THRESHOLD))))
 
 # Extractions in a row that may veto a type's purge before it is reported as an alert. Dumps are
 # a month apart, so one veto is a bad record to deal with and two mean stale rows are piling up.
@@ -426,6 +603,8 @@ def batch_config() -> BatchConfig:
 # Global shutdown flag, and the signal that set it (for the log line emitted from normal code).
 shutdown_requested = False
 shutdown_signum: int | None = None
+# Monotonic time the shutdown request arrived; the stop-grace deadline counts from it.
+shutdown_requested_at: float | None = None
 
 
 def signal_handler(signum: int, _frame: Any) -> None:
@@ -435,8 +614,9 @@ def signal_handler(signum: int, _frame: Any) -> None:
     raise ``RuntimeError: reentrant call inside <stdout>``. The receipt is logged by
     ``announce_shutdown_request`` from normal code instead.
     """
-    global shutdown_requested, shutdown_signum
+    global shutdown_requested, shutdown_signum, shutdown_requested_at
     shutdown_signum = signum
+    shutdown_requested_at = time.monotonic()
     shutdown_requested = True
 
 
@@ -522,8 +702,9 @@ async def cancel_all_consumers() -> None:
     """
     global consumer_cancellation_failed
 
-    # Prevent completion timers from racing shutdown's confirmed cancellation RPCs.
-    pending = list(consumer_cancel_tasks.values())
+    # Prevent completion timers and terminal-retry resubscriptions from racing shutdown's
+    # confirmed cancellation RPCs.
+    pending = [*consumer_cancel_tasks.values(), *terminal_retry_tasks.values()]
     for task in pending:
         task.cancel()
     if pending:
@@ -684,6 +865,150 @@ async def _close_delivery_channels() -> None:
             await asyncio.wait_for(channel.close(), timeout=CONSUMER_CANCEL_TIMEOUT)
 
 
+def terminal_retry_pending(data_type: str) -> bool:
+    """Whether ``data_type``'s consumer is paused until a backed-off retry of its terminal marker."""
+    resume_at = terminal_retry_resume_at.get(data_type)
+    return resume_at is not None and time.monotonic() < resume_at
+
+
+def clear_terminal_retry(data_type: str) -> None:
+    """Forget a type's terminal failures once its marker has settled, acked or dead-lettered."""
+    terminal_retry_attempts.pop(data_type, None)
+    terminal_retry_resume_at.pop(data_type, None)
+    terminal_retry_health.pop(data_type, None)
+    task = terminal_retry_tasks.pop(data_type, None)
+    if task is not None and task is not asyncio.current_task():
+        task.cancel()
+
+
+async def _stop_consumer_for_terminal_retry(data_type: str) -> bool:
+    """Stop ``data_type``'s deliveries before its failed terminal marker goes back to the queue.
+
+    True when cancel-ok confirmed the consumer stopped, or none is subscribed, so the caller may
+    nack the marker. False when the type's own channel had to be closed instead, which has
+    already returned the marker to the queue, or when not even that could be confirmed: the
+    marker must then stay unacked, and `consumer_cancellation_failed` has the periodic checker
+    close the transport. Other types keep consuming in the first two cases.
+    """
+    global consumer_cancellation_failed
+
+    consumer_tag = consumer_tags.get(data_type)
+    if consumer_tag is None:
+        return True
+    queue = queues.get(data_type)
+    if queue is not None:
+        try:
+            # Wait for cancel-ok: `nowait=True` would let the nack below race a live subscriber.
+            await asyncio.wait_for(queue.cancel(consumer_tag, nowait=False, timeout=CONSUMER_CANCEL_TIMEOUT), timeout=CONSUMER_CANCEL_TIMEOUT)
+        except Exception as exc:
+            logger.error("❌ Could not confirm the consumer cancel before a terminal retry", data_type=data_type, error_type=type(exc).__name__)
+        else:
+            if consumer_tags.get(data_type) == consumer_tag:
+                consumer_tags.pop(data_type, None)
+                telemetry.record_consumer_stopped()
+            return True
+    channel = delivery_channels.get(data_type)
+    if channel is not None:
+        try:
+            await asyncio.wait_for(channel.close(), timeout=CONSUMER_CANCEL_TIMEOUT)
+        except Exception as exc:
+            if getattr(channel, "is_closed", False) is not True:
+                logger.error("❌ Could not close the delivery channel before a terminal retry", data_type=data_type, error_type=type(exc).__name__)
+                consumer_cancellation_failed = True
+                return False
+        if delivery_channels.get(data_type) is channel:
+            delivery_channels.pop(data_type, None)
+        if consumer_tags.get(data_type) == consumer_tag:
+            consumer_tags.pop(data_type, None)
+            telemetry.record_consumer_stopped()
+        return False
+    consumer_cancellation_failed = True
+    return False
+
+
+async def pause_for_terminal_retry(data_type: str, message: AbstractIncomingMessage, stage: str, error_type: str) -> None:
+    """Requeue a terminal marker whose purge or refresh failed, without letting it hot-loop.
+
+    Only this type's consumer stops: the failure is this type's purge, and the other types'
+    records and markers have nothing to wait for. Every consecutive failure doubles the wait,
+    from TERMINAL_RETRY_BASE_S up to TERMINAL_RETRY_MAX_S, and the type's health entry says so.
+    """
+    attempt = terminal_retry_attempts.get(data_type, 0) + 1
+    terminal_retry_attempts[data_type] = attempt
+    delay = min(TERMINAL_RETRY_BASE_S * 2 ** min(attempt - 1, 20), TERMINAL_RETRY_MAX_S)
+    terminal_retry_resume_at[data_type] = time.monotonic() + delay
+    terminal_retry_health[data_type] = {
+        "stage": stage,
+        "attempts": attempt,
+        "retry_in_s": delay,
+        "retry_at": (datetime.now(UTC) + timedelta(seconds=delay)).isoformat(),
+        "error_type": error_type,
+    }
+    # A grace-period cancel scheduled by an earlier file_complete would race the cancel below.
+    pending_cancel = consumer_cancel_tasks.pop(data_type, None)
+    if pending_cancel is not None:
+        pending_cancel.cancel()
+    if await _stop_consumer_for_terminal_retry(data_type):
+        try:
+            await message.nack(requeue=True)
+        except Exception as exc:
+            # Its channel is gone, and closing a channel returns its unacked deliveries.
+            logger.warning(
+                "⚠️ Could not requeue the terminal marker; its channel closure returns it", data_type=data_type, error_type=type(exc).__name__
+            )
+    previous = terminal_retry_tasks.get(data_type)
+    if previous is not None:
+        previous.cancel()
+    terminal_retry_tasks[data_type] = asyncio.create_task(_resume_after_terminal_backoff(data_type))
+    logger.error(
+        "❌ extraction_complete failed — paused this type's consumer until a backed-off retry",
+        data_type=data_type,
+        stage=stage,
+        attempt=attempt,
+        retry_in_s=delay,
+        error_type=error_type,
+    )
+
+
+async def _resume_terminal_retry_consumer(data_type: str) -> bool:
+    """Resubscribe ``data_type`` once its backoff has passed. True once it is consuming again."""
+    # A closed durable gate or an unconfirmed cancel belongs to its own recovery, which runs
+    # first: until then a tag still listed here may be the uncertain one, not a live consumer.
+    if consumer_cancellation_failed or (durable_refresh_active and (durable_refresh_paused or not durable_refresh_ready)):
+        return False
+    if data_type in consumer_tags:
+        return True
+    if active_connection is None:
+        await _recover_consumers()
+        return data_type in consumer_tags
+    try:
+        consumer_tags[data_type] = await _start_consumer(data_type)
+    except Exception as exc:
+        logger.error("❌ Could not resubscribe for a terminal retry", data_type=data_type, error_type=type(exc).__name__)
+        delivery_channels.pop(data_type, None)
+        return False
+    telemetry.record_consumer_started()
+    last_message_time[data_type] = time.time()
+    logger.info("🔁 Resubscribed to retry extraction_complete", data_type=data_type, attempt=terminal_retry_attempts.get(data_type))
+    return True
+
+
+async def _resume_after_terminal_backoff(data_type: str) -> None:
+    """Wait out ``data_type``'s backoff, then resubscribe it, retrying until it consumes again."""
+    try:
+        while not shutdown_requested:
+            wait = terminal_retry_resume_at.get(data_type, 0.0) - time.monotonic()
+            if wait > 0:
+                await asyncio.sleep(wait)
+                continue
+            if await _resume_terminal_retry_consumer(data_type):
+                return
+            await asyncio.sleep(TERMINAL_RETRY_BASE_S)
+    finally:
+        if terminal_retry_tasks.get(data_type) is asyncio.current_task():
+            terminal_retry_tasks.pop(data_type, None)
+
+
 async def attempt_durable_recovery() -> bool:
     """Reopen delivery only after schema and every failed signal are committed.
 
@@ -698,7 +1023,7 @@ async def attempt_durable_recovery() -> bool:
     async with durable_refresh_pause_lock:
         if durable_refresh_broker_reset_pending and not await _reset_durable_broker():
             return False
-        if not await probe_durable_schema(connection_pool, logger):
+        if not await probe_durable_schema(connection_pool, logger, schema_missing_tables):
             durable_refresh_ready = False
             durable_refresh_paused = True
             durable_refresh_health.update({"status": "degraded", "consumer_pause": True, "last_sanitized_failure": "schema_unavailable"})
@@ -821,8 +1146,12 @@ async def close_database_after_broker_drain() -> bool:
 
 
 async def check_all_consumers_idle() -> bool:
-    """Check if all consumers are cancelled (idle) AND all files completed."""
-    return len(consumer_tags) == 0 and len(DATA_TYPES) == len(completed_files)
+    """Check if all consumers are cancelled (idle) AND all files completed.
+
+    A type waiting out a terminal retry is not idle: its marker is still queued, and its resume
+    task will resubscribe on the open connection.
+    """
+    return len(consumer_tags) == 0 and len(DATA_TYPES) == len(completed_files) and not terminal_retry_tasks
 
 
 async def check_consumers_unexpectedly_dead() -> bool:
@@ -836,7 +1165,8 @@ async def check_consumers_unexpectedly_dead() -> bool:
         True if consumers must be re-established
     """
     no_active_consumers = len(consumer_tags) == 0
-    files_incomplete = len(completed_files) < len(DATA_TYPES)
+    # A type paused for a backed-off terminal retry did not die; its own task resumes it.
+    files_incomplete = any(t not in completed_files and not terminal_retry_pending(t) for t in DATA_TYPES)
 
     return no_active_consumers and files_incomplete and not shutdown_requested
 
@@ -982,7 +1312,8 @@ async def recover_parked_markers() -> bool:
     resumed = False
     for data_type in pending:
         depth = await queue_depth(data_type)
-        if not depth or data_type in consumer_tags or active_connection is None:
+        # A type paused for a backed-off terminal retry is parked on purpose; its own task resumes it.
+        if not depth or data_type in consumer_tags or terminal_retry_pending(data_type) or active_connection is None:
             continue
         try:
             consumer_tags[data_type] = await _start_consumer(data_type)
@@ -1248,7 +1579,8 @@ async def _recover_consumers() -> None:
             # are permanently gated off, silently starving that data type.
             pending_counts = dict(queues_with_messages)
             for data_type in DATA_TYPES:
-                if data_type in queues and data_type not in consumer_tags:
+                # A type paused for a backed-off terminal retry stays paused; its own task resumes it.
+                if data_type in queues and data_type not in consumer_tags and not terminal_retry_pending(data_type):
                     consumer_tag = await _start_consumer(data_type)
                     consumer_tags[data_type] = consumer_tag
                     telemetry.record_consumer_started()
@@ -1387,6 +1719,7 @@ def record_persistence() -> PostgreSQLRecordPersistence:
         media_for_release,
         seen_mode,
         seen_min_fraction,
+        version_guard=version_guard,
     )
 
 
@@ -1475,370 +1808,481 @@ async def on_data_message(message: AbstractIncomingMessage, data_type: str) -> N
         await _process_data_message(message, data_type, span)
 
 
-async def _process_data_message(message: AbstractIncomingMessage, data_type: str, span: Any) -> None:
+class TerminalRecorder(Protocol):
+    """The per-delivery callback that records a delivery's terminal outcome once."""
+
+    def __call__(self, outcome: str, error_type: str | None = None) -> None: ...
+
+
+class _PurgeOutcome(NamedTuple):
+    """What the stale-row purge step of an ``extraction_complete`` decided."""
+
+    ok: bool
+    error_type: str | None
+    vetoed: bool
+
+
+class _RefreshOutcome(NamedTuple):
+    """What the derived-relation refresh step of an ``extraction_complete`` decided."""
+
+    ok: bool
+    error_type: str | None
+    durable_handoff_failed: bool
+
+
+async def _purge_for_extraction(data: dict[str, Any], data_type: str) -> _PurgeOutcome:
+    """Purge stale rows for ``data_type``, or record a veto instead, before the terminal signal is recorded."""
+    # Purge stale rows from prior extractions, unless a record of this type is in the
+    # DLQ: it was never upserted, so its row's updated_at was never refreshed and would
+    # otherwise look stale and get purged. The veto is written to the latch first, so it
+    # holds for a redelivery of this signal and can be counted across dumps.
+    purge_ok = True
+    purge_error_type: str | None = None
+    veto_reason = await purge_veto_reason(data_type, data)
+    purge_vetoed = veto_reason is not None
+    if purge_vetoed:
+        logger.warning(
+            "⚠️ Skipping stale row purge — some dump-present rows may not have been refreshed",
+            data_type=data_type,
+            reason=veto_reason,
+        )
+        purge_ok = await persist_purge_veto(data_type, data)
+        if purge_ok:
+            await start_seen_list(data_type, data.get("started_at", ""))
+        else:
+            purge_error_type = "purge_veto_unrecorded"
+    elif connection_pool is not None:
+        seen_veto: str | None = None
+        try:
+            record_counts = data.get("record_counts", {})
+            seen_veto = await purge_stale_rows(
+                data_type,
+                data.get("started_at", ""),
+                record_counts.get(data_type),
+            )
+        except Exception as purge_exc:
+            logger.error(
+                "❌ Purge failed, requeueing extraction_complete for a backed-off retry",
+                data_type=data_type,
+                error_type=type(purge_exc).__name__,
+                error=str(purge_exc),
+            )
+            purge_ok = False
+            purge_error_type = type(purge_exc).__name__
+        if seen_veto is not None:
+            # A seen list that is lost or short is recorded exactly like a dead-letter
+            # veto, so a redelivery stays vetoed and the consecutive-veto alert counts it.
+            # Then the list restarts, so the next extraction has an intact one.
+            purge_ok = await persist_purge_veto(data_type, data)
+            if purge_ok:
+                await start_seen_list(data_type, data.get("started_at", ""))
+            else:
+                purge_error_type = "purge_veto_unrecorded"
+    return _PurgeOutcome(purge_ok, purge_error_type, purge_vetoed)
+
+
+async def _commit_durable_signal(data: dict[str, Any], data_type: str) -> bool:
+    """Commit the durable terminal signal and its job; ``False`` when the commit failed."""
+    try:
+        admission = write_admission
+        if admission is None:
+            raise DatabaseUnavailableError("Write admission not initialized")
+        async with admission.slot():
+            durable = await record_durable_signal(connection_pool, data.get("version"), data_type, DATA_TYPES)
+        logger.info(
+            "✅ Derived-refresh signal durably committed before acknowledgement",
+            version=durable.version,
+            generation=durable.generation,
+            scheduled=durable.scheduled,
+            superseded=durable.superseded,
+            received=sorted(durable.signals),
+            closed=list(durable.closed),
+        )
+    except Exception as refresh_exc:
+        logger.error(
+            "❌ Durable signal/job commit failed — requeueing terminal signal",
+            data_type=data_type,
+            error_type=type(refresh_exc).__name__,
+        )
+        return False
+    return True
+
+
+async def _refresh_inline(data: dict[str, Any], data_type: str, pool: AsyncPostgreSQLPool, latch_relation: LatchRelation) -> tuple[bool, str | None]:
+    """Record the extraction signal and run the derived pass inline; ``(ok, error_type)``."""
     global derived_relation_refresh_last_refused
 
-    message_started = time.perf_counter()
-
-    def record_terminal(outcome: str, error_type: str | None = None) -> None:
-        """Record this delivery's outcome once it reaches a terminal ack/nack.
-
-        Covers both the domain groovemap.pipeline.messages/.message.duration metrics
-        and, since this handler consumes via ``queue.consume`` directly rather than
-        through ``common.process_message_with_retry``, the messaging.client.* metrics
-        that wrapper would otherwise have emitted for free. A message handed to the
-        batch processor (BATCH_MODE) is NOT terminal here — its outcome is recorded by
-        batch_processor.py when the batch it lands in actually flushes.
-        """
-        duration = time.perf_counter() - message_started
-        telemetry.record_message(data_type, outcome, duration)
-        telemetry.record_consumed_message(data_type, duration, error_type)
-
-    if shutdown_requested:
-        # Leave the delivery UNACKED — never nack(requeue=True) here. The
-        # consumer is still subscribed at this point, so a requeue is redelivered
-        # within milliseconds and nacked again, in a hot loop that nothing ends.
-        # Returning without settling lets the connection close requeue them
-        # exactly once, which spends one x-delivery-count.
-        logger.debug("🛑 Shutdown requested, leaving message unacked for redelivery")
-        return
-
-    try:
-        data: dict[str, Any] = loads(message.body)
-
-        if data.get("type") not in ("file_complete", "extraction_complete"):
-            # The first record of the next extraction re-arms progress/stuck detection
-            # and invalidates the previous run's grace-period cancellation timer.
-            completed_files.discard(data_type)
-            extraction_signalled.discard(data_type)
-            pending_cancel = consumer_cancel_tasks.pop(data_type, None)
-            if pending_cancel is not None:
-                pending_cancel.cancel()
-
-        # Check if this is a file completion message
-        if data.get("type") == "file_complete":
-            total_processed = data.get("total_processed", 0)
-            logger.info(f"✅ File processing complete for {data_type}! Total records processed: {total_processed}")
-
-            # Flush remaining batches for this data type before cancellation
-            if batch_processor is not None and not await batch_processor.flush_queue(data_type):
-                # The drain gave up with rows still pending (typically a database
-                # outage). Marking the file complete here would cancel the
-                # consumer and let purge_stale_rows delete the very rows those
-                # pending messages were about to refresh, while the service
-                # reports success. Requeue the marker instead — the pending
-                # records stay queued and periodic_flush retries them.
+    refresh_ok = True
+    refresh_error_type: str | None = None
+    async with derived_refresh_lock:
+        try:
+            version = extraction_latch_key(data)
+            if version is None:
+                # No version and no started_at. Every such dump would land on one
+                # latch row, the first would stamp it refreshed, and every dump
+                # after it would read as already done and silently never refresh.
+                # Nothing can tell them apart, so nothing is recorded.
+                derived_relation_refresh_last_refused = {
+                    "at": datetime.now(UTC).isoformat(),
+                    "data_type": data_type,
+                    "reason": "extraction_complete named no extraction (no version, no started_at)",
+                }
                 logger.error(
-                    "❌ Flush incomplete — requeueing file_complete instead of marking the file done",
+                    "❌ extraction_complete names no extraction (no version, no started_at) — "
+                    "recording no signal and refreshing no derived relations",
                     data_type=data_type,
                 )
-                await message.nack(requeue=True)
-                record_terminal("failed", "flush_incomplete")
-                return
-
-            # Mark complete only after flush to prevent premature idle detection
-            completed_files.add(data_type)
-
-            # Schedule consumer cancellation if enabled
-            if CONSUMER_CANCEL_DELAY > 0 and data_type in queues:
-                await schedule_consumer_cancellation(data_type, queues[data_type])
-
-            await message.ack()
-            record_terminal("processed")
-            return
-
-        # Check if this is an extraction completion message
-        if data.get("type") == "extraction_complete":
-            logger.info(
-                "🏁 Received extraction_complete signal",
-                data_type=data_type,
-                version=data.get("version"),
-            )
-
-            # Flush remaining batches for this data type before cleanup. A purge
-            # on top of an incomplete drain is actively destructive: the pending
-            # messages' rows still carry an old updated_at, so purge_stale_rows
-            # would DELETE exactly the records that were about to be refreshed.
-            if batch_processor is not None and not await batch_processor.flush_queue(data_type):
-                logger.error(
-                    "❌ Flush incomplete — requeueing extraction_complete instead of purging stale rows",
+                raise _UnnamedExtraction
+            admission = write_admission
+            if admission is None:
+                raise DatabaseUnavailableError("Write admission not initialized")
+            async with admission.slot():
+                latch = await record_extraction_signal(pool, latch_relation, version, data_type)
+                if latch.should_refresh(DATA_TYPES):
+                    await refresh_derived_relations(pool, logger, version, latch_relation)
+            if latch.already_refreshed:
+                logger.info(
+                    "✅ Derived relations were already refreshed for this extraction",
                     data_type=data_type,
+                    version=version,
                 )
-                await message.nack(requeue=True)
-                record_terminal("failed", "flush_incomplete")
-                return
-
-            if durable_refresh_active:
-                try:
-                    ordered_version(data.get("version"))
-                except ValueError:
-                    derived_relation_refresh_last_refused = {
-                        "at": datetime.now(UTC).isoformat(),
-                        "data_type": data_type,
-                        "reason": "durable extraction_complete lacks a valid ordered YYYYMMDD version",
-                    }
-                    logger.error("❌ Refusing versionless or unordered terminal extraction signal", data_type=data_type)
-                    await message.nack(requeue=False)
-                    record_terminal("failed", "invalid_extraction_version")
-                    return
-
-            # Purge stale rows from prior extractions, unless a record of this type is in the
-            # DLQ: it was never upserted, so its row's updated_at was never refreshed and would
-            # otherwise look stale and get purged. The veto is written to the latch first, so it
-            # holds for a redelivery of this signal and can be counted across dumps.
-            purge_ok = True
-            veto_reason = await purge_veto_reason(data_type, data)
-            purge_vetoed = veto_reason is not None
-            if purge_vetoed:
+            elif latch.superseded:
                 logger.warning(
-                    "⚠️ Skipping stale row purge — some dump-present rows may not have been refreshed",
+                    "⏭️ Ignoring a straggler extraction_complete — a later extraction has started",
                     data_type=data_type,
-                    reason=veto_reason,
+                    version=version,
                 )
-                purge_ok = await persist_purge_veto(data_type, data)
-                if purge_ok:
-                    await start_seen_list(data_type, data.get("started_at", ""))
-            elif connection_pool is not None:
-                seen_veto: str | None = None
-                try:
-                    record_counts = data.get("record_counts", {})
-                    seen_veto = await purge_stale_rows(
-                        data_type,
-                        data.get("started_at", ""),
-                        record_counts.get(data_type),
-                    )
-                except Exception as purge_exc:
-                    logger.error(
-                        "❌ Purge failed, nacking extraction_complete for retry",
-                        data_type=data_type,
-                        error=str(purge_exc),
-                    )
-                    purge_ok = False
-                if seen_veto is not None:
-                    # A seen list that is lost or short is recorded exactly like a dead-letter
-                    # veto, so a redelivery stays vetoed and the consecutive-veto alert counts it.
-                    # Then the list restarts, so the next extraction has an intact one.
-                    purge_ok = await persist_purge_veto(data_type, data)
-                    if purge_ok:
-                        await start_seen_list(data_type, data.get("started_at", ""))
-
-            # Record the terminal signal only after this type's purge. Durable mode
-            # commits the fourth signal and a scheduled job before ack; its worker
-            # then runs the entire derived pass in a separate fenced transaction.
-            # Explicit inline rollback still runs that pass before ack and nacks on
-            # failure. Both paths use the same latch and refresh implementation.
-            refresh_ok = True
-            durable_handoff_failed = False
-            if purge_ok and durable_refresh_active:
-                if connection_pool is None or not durable_refresh_ready:
-                    logger.error("❌ Durable refresh schema unavailable — requeueing terminal signal", data_type=data_type)
-                    refresh_ok = False
-                    durable_handoff_failed = True
-                else:
-                    try:
-                        admission = write_admission
-                        if admission is None:
-                            raise DatabaseUnavailableError("Write admission not initialized")
-                        async with admission.slot():
-                            durable = await record_durable_signal(connection_pool, data.get("version"), data_type, DATA_TYPES)
-                        logger.info(
-                            "✅ Derived-refresh signal durably committed before acknowledgement",
-                            version=durable.version,
-                            generation=durable.generation,
-                            scheduled=durable.scheduled,
-                            superseded=durable.superseded,
-                            received=sorted(durable.signals),
-                            closed=list(durable.closed),
-                        )
-                    except Exception as refresh_exc:
-                        logger.error(
-                            "❌ Durable signal/job commit failed — requeueing terminal signal",
-                            data_type=data_type,
-                            error_type=type(refresh_exc).__name__,
-                        )
-                        refresh_ok = False
-                        durable_handoff_failed = True
-            elif purge_ok and connection_pool is not None and extraction_latch is None:
-                logger.warning(
-                    "⚠️ Skipping the derived-relation refresh — no extraction latch relation is declared",
-                    data_type=data_type,
-                )
-            elif purge_ok and connection_pool is not None and extraction_latch is not None:
-                async with derived_refresh_lock:
-                    try:
-                        version = extraction_latch_key(data)
-                        if version is None:
-                            # No version and no started_at. Every such dump would land on one
-                            # latch row, the first would stamp it refreshed, and every dump
-                            # after it would read as already done and silently never refresh.
-                            # Nothing can tell them apart, so nothing is recorded.
-                            derived_relation_refresh_last_refused = {
-                                "at": datetime.now(UTC).isoformat(),
-                                "data_type": data_type,
-                                "reason": "extraction_complete named no extraction (no version, no started_at)",
-                            }
-                            logger.error(
-                                "❌ extraction_complete names no extraction (no version, no started_at) — "
-                                "recording no signal and refreshing no derived relations",
-                                data_type=data_type,
-                            )
-                            raise _UnnamedExtraction
-                        admission = write_admission
-                        if admission is None:
-                            raise DatabaseUnavailableError("Write admission not initialized")
-                        async with admission.slot():
-                            latch = await record_extraction_signal(connection_pool, extraction_latch, version, data_type)
-                            if latch.should_refresh(DATA_TYPES):
-                                await refresh_derived_relations(connection_pool, logger, version, extraction_latch)
-                        if latch.already_refreshed:
-                            logger.info(
-                                "✅ Derived relations were already refreshed for this extraction",
-                                data_type=data_type,
-                                version=version,
-                            )
-                        elif latch.superseded:
-                            logger.warning(
-                                "⏭️ Ignoring a straggler extraction_complete — a later extraction has started",
-                                data_type=data_type,
-                                version=version,
-                            )
-                        else:
-                            logger.info(
-                                "⏳ Deferring the derived-relation refresh until every data type completes",
-                                data_type=data_type,
-                                version=version,
-                                received=sorted(latch.signals),
-                                pending=latch.pending(DATA_TYPES),
-                            )
-                    except _UnnamedExtraction:
-                        # Already logged. The delivery is still terminal: the purge ran and
-                        # this type is complete, and requeueing would only redeliver a
-                        # message that can never gain a version.
-                        pass
-                    except Exception as refresh_exc:
-                        logger.error(
-                            "❌ Derived-relation refresh failed, nacking extraction_complete for retry",
-                            data_type=data_type,
-                            error=str(refresh_exc),
-                        )
-                        refresh_ok = False
-            # ── end gm-discogs-sql-loader-2eg.3 ──────────────────────────────
-
-            if purge_ok and refresh_ok:
-                # extraction_complete is this type's terminal signal, so it must also
-                # (re-)mark the type complete. completed_files is otherwise written
-                # only by file_complete and ERASED by _recover_consumers for any type
-                # whose queue still holds messages — and when the only pending message
-                # IS this signal, nothing ever restored the flag. The service then
-                # logged "Stalled consumers detected" at ERROR every 30s forever,
-                # check_all_consumers_idle() could never return True, and the
-                # connection plus four idle consumers were held open until restart.
-                # A plain restart between the file_complete ack and this delivery
-                # reaches the same terminal state.
-                completed_files.add(data_type)
-                extraction_signalled.add(data_type)
-
-                # Re-arm cancellation: the file_complete that originally scheduled it
-                # was consumed in an earlier session or before recovery.
-                if CONSUMER_CANCEL_DELAY > 0 and data_type in queues:
-                    await schedule_consumer_cancellation(data_type, queues[data_type])
-
-                await message.ack()
-                # Only now is this process's flag spent; the latch and the DLQ still hold. Cleared any earlier, a failed commit or ack
-                # would redeliver this signal with the veto gone, and it would purge rows
-                # whose records are still in the DLQ.
-                if purge_vetoed and batch_processor is not None:
-                    batch_processor.reset_dlq_nacks(data_type)
-                # After the signal commits, because a clean run counts only once it is recorded.
-                await report_purge_vetoes(data_type)
-                record_terminal("processed")
             else:
-                if durable_handoff_failed and not await pause_durable_consumers(data_type, ordered_version(data.get("version"))):
-                    # Cancellation was not confirmed. Closing its channel
-                    # requeues once; if closure also failed, recovery keeps
-                    # trying while this delivery remains unsettled.
-                    record_terminal("failed", "durable_consumer_pause_failed")
-                    return
-                await message.nack(requeue=True)
-                record_terminal("failed", "purge_failed" if not purge_ok else "refresh_failed")
-            return
-
-        # Normal message processing - require a non-empty 'id' field.
-        # Falsy (not just absent), matching every sibling site: graphinator.py's
-        # `if not record.get("id")`, both batch processors' `if not data_id`, and the
-        # brainz* consumers. Key-presence alone let `"id": null` through to an INSERT
-        # into a NOT NULL PRIMARY KEY, whose deterministic IntegrityError landed in the
-        # generic handler and was nacked with requeue=True — burning all 20 redeliveries
-        # before dead-lettering — while `"id": ""` silently wrote a junk row keyed on the
-        # empty string and acked it as success.
-        if not data.get("id"):
-            logger.error("❌ Message missing 'id' field", data=data)
-            await message.nack(requeue=False)
-            record_terminal("failed", "missing_id")
-            return
-
-        # If batch mode is enabled, delegate to batch processor
-        if BATCH_MODE and batch_processor is not None:
-            accepted = await batch_processor.add_message(
+                logger.info(
+                    "⏳ Deferring the derived-relation refresh until every data type completes",
+                    data_type=data_type,
+                    version=version,
+                    received=sorted(latch.signals),
+                    pending=latch.pending(DATA_TYPES),
+                )
+        except _UnnamedExtraction:
+            # Already logged. The delivery is still terminal: the purge ran and
+            # this type is complete, and requeueing would only redeliver a
+            # message that can never gain a version.
+            pass
+        except Exception as refresh_exc:
+            logger.error(
+                "❌ Derived-relation refresh failed, requeueing extraction_complete for a backed-off retry",
                 data_type=data_type,
-                data=data,
-                ack_callback=message.ack,
-                # This delivery's CONSUMER span closes when the handler returns, long
-                # before the batch it joined is written, so the flush span links back to
-                # it instead of nesting under it.
-                span_context=telemetry.span_context_of(span),
-                # requeue=False: this callback nacks permanently-invalid input
-                # (unknown data_type, missing 'id', normalize failure, poison
-                # batch) — send it straight to the DLQ instead of retrying what
-                # cannot succeed. Matches the non-batch validation path above.
-                # Transient failures are held in memory and retried in-process.
-                nack_callback=lambda: message.nack(requeue=False),
-                # A delivery held in PostgreSQL backoff past BATCH_MAX_HOLD_S goes back to the
-                # broker, which redelivers it later. The engine counts those returns from
-                # these headers and dead-letters one past BatchConfig.max_requeues.
-                requeue_callback=lambda: message.nack(requeue=True),
-                headers=getattr(message, "headers", None),
+                error_type=type(refresh_exc).__name__,
+                error=str(refresh_exc),
             )
+            refresh_ok = False
+            refresh_error_type = type(refresh_exc).__name__
+    return refresh_ok, refresh_error_type
 
-            # Only update progress tracking when message was actually accepted
-            if accepted and data_type in message_counts:
-                message_counts[data_type] += 1
-                last_message_time[data_type] = time.time()
+
+async def _refresh_for_extraction(data: dict[str, Any], data_type: str, purge: _PurgeOutcome) -> _RefreshOutcome:
+    """Record the terminal signal, durably or inline, only after this type's purge succeeded."""
+    # Record the terminal signal only after this type's purge. Durable mode
+    # commits the fourth signal and a scheduled job before ack; its worker
+    # then runs the entire derived pass in a separate fenced transaction.
+    # Explicit inline rollback still runs that pass before ack and nacks on
+    # failure. Both paths use the same latch and refresh implementation.
+    if purge.ok and durable_refresh_active:
+        if connection_pool is None or not durable_refresh_ready:
+            logger.error("❌ Durable refresh schema unavailable — requeueing terminal signal", data_type=data_type)
+            return _RefreshOutcome(False, None, True)
+        if not await _commit_durable_signal(data, data_type):
+            return _RefreshOutcome(False, None, True)
+    elif purge.ok and connection_pool is not None and extraction_latch is None:
+        logger.warning(
+            "⚠️ Skipping the derived-relation refresh — no extraction latch relation is declared",
+            data_type=data_type,
+        )
+    elif purge.ok and connection_pool is not None and extraction_latch is not None:
+        ok, error_type = await _refresh_inline(data, data_type, connection_pool, extraction_latch)
+        return _RefreshOutcome(ok, error_type, False)
+    return _RefreshOutcome(True, None, False)
+
+
+async def _settle_extraction_complete(
+    message: AbstractIncomingMessage,
+    data: dict[str, Any],
+    data_type: str,
+    record_terminal: TerminalRecorder,
+    purge: _PurgeOutcome,
+    refresh: _RefreshOutcome,
+) -> None:
+    """Ack the marker once purge and refresh both held; otherwise pause for a backed-off retry."""
+    if purge.ok and refresh.ok:
+        # extraction_complete is this type's terminal signal, so it must also
+        # (re-)mark the type complete. completed_files is otherwise written
+        # only by file_complete and ERASED by _recover_consumers for any type
+        # whose queue still holds messages — and when the only pending message
+        # IS this signal, nothing ever restored the flag. The service then
+        # logged "Stalled consumers detected" at ERROR every 30s forever,
+        # check_all_consumers_idle() could never return True, and the
+        # connection plus four idle consumers were held open until restart.
+        # A plain restart between the file_complete ack and this delivery
+        # reaches the same terminal state.
+        completed_files.add(data_type)
+        extraction_signalled.add(data_type)
+
+        # Re-arm cancellation: the file_complete that originally scheduled it
+        # was consumed in an earlier session or before recovery.
+        if CONSUMER_CANCEL_DELAY > 0 and data_type in queues:
+            await schedule_consumer_cancellation(data_type, queues[data_type])
+
+        await message.ack()
+        clear_terminal_retry(data_type)
+        # Only now is this process's flag spent; the latch and the DLQ still hold. Cleared any earlier, a failed commit or ack
+        # would redeliver this signal with the veto gone, and it would purge rows
+        # whose records are still in the DLQ.
+        if purge.vetoed and batch_processor is not None:
+            batch_processor.reset_dlq_nacks(data_type)
+        # After the signal commits, because a clean run counts only once it is recorded.
+        await report_purge_vetoes(data_type)
+        record_terminal("processed")
+    else:
+        if refresh.durable_handoff_failed and not await pause_durable_consumers(data_type, ordered_version(data.get("version"))):
+            # Cancellation was not confirmed. Closing its channel
+            # requeues once; if closure also failed, recovery keeps
+            # trying while this delivery remains unsettled.
+            record_terminal("failed", "durable_consumer_pause_failed")
+            return
+        if refresh.durable_handoff_failed:
+            # Every consumer is already paused, so this nack cannot hot-loop.
+            await message.nack(requeue=True)
+        elif not purge.ok:
+            await pause_for_terminal_retry(data_type, message, "purge", purge.error_type or "purge_failed")
+        else:
+            await pause_for_terminal_retry(data_type, message, "refresh", refresh.error_type or "refresh_failed")
+        record_terminal("failed", "purge_failed" if not purge.ok else "refresh_failed")
+
+
+async def _handle_extraction_complete(
+    message: AbstractIncomingMessage,
+    data: dict[str, Any],
+    data_type: str,
+    record_terminal: TerminalRecorder,
+) -> None:
+    """Settle an ``extraction_complete`` marker: flush, validate, purge, refresh, then ack or retry.
+
+    Always settles ``message`` (ack, nack, or the terminal-retry pause) and records the outcome,
+    except where a durable consumer pause fails and the delivery is left for recovery.
+    """
+    global derived_relation_refresh_last_refused
+
+    logger.info(
+        "🏁 Received extraction_complete signal",
+        data_type=data_type,
+        version=data.get("version"),
+    )
+
+    # Flush remaining batches for this data type before cleanup. A purge
+    # on top of an incomplete drain is actively destructive: the pending
+    # messages' rows still carry an old updated_at, so purge_stale_rows
+    # would DELETE exactly the records that were about to be refreshed.
+    if batch_processor is not None and not await batch_processor.flush_queue(data_type):
+        logger.error(
+            "❌ Flush incomplete — requeueing extraction_complete instead of purging stale rows",
+            data_type=data_type,
+        )
+        await message.nack(requeue=True)
+        record_terminal("failed", "flush_incomplete")
+        return
+
+    if durable_refresh_active:
+        try:
+            ordered_version(data.get("version"))
+        except ValueError:
+            derived_relation_refresh_last_refused = {
+                "at": datetime.now(UTC).isoformat(),
+                "data_type": data_type,
+                "reason": "durable extraction_complete lacks a valid ordered YYYYMMDD version",
+            }
+            logger.error("❌ Refusing versionless or unordered terminal extraction signal", data_type=data_type)
+            await message.nack(requeue=False)
+            record_terminal("failed", "invalid_extraction_version")
+            clear_terminal_retry(data_type)
             return
 
-        # Non-batch mode: process individual messages
-        data_id: str = data["id"]
-
-        # Apply consumer-side normalization (year parsing from date strings)
-        data = normalize_record(data_type, data)
-
-        # Extract record details for logging
-        record_name = None
-        if data_type == "artists":
-            record_name = data.get("name", "Unknown Artist")
-        elif data_type == "labels":
-            record_name = data.get("name", "Unknown Label")
-        elif data_type == "releases":
-            record_name = data.get("title", "Unknown Release")
-        elif data_type == "masters":
-            record_name = data.get("title", "Unknown Master")
-
-        # Log at debug level to reduce noise
-        if record_name:
-            logger.debug(
-                "🔄 Processing record",
-                data_type=data_type[:-1],
-                data_id=data_id,
-                record_name=record_name,
-            )
-        else:
-            logger.debug("🔄 Processing record", data_type=data_type[:-1], data_id=data_id)
-
-    except Exception as e:
-        logger.error("❌ Failed to parse message", error=str(e))
+    # A marker whose purge inputs cannot be parsed fails the same way on every delivery,
+    # so it is refused to the DLQ like an unordered version above, never requeued: a nack
+    # does not spend x-delivery-limit, and it would come straight back forever.
+    marker_defect = purge_input_defect(data, data_type)
+    if marker_defect is not None:
+        derived_relation_refresh_last_refused = {
+            "at": datetime.now(UTC).isoformat(),
+            "data_type": data_type,
+            "reason": marker_defect,
+        }
+        logger.error("❌ Refusing an extraction_complete that cannot be parsed", data_type=data_type, reason=marker_defect)
         await message.nack(requeue=False)
-        record_terminal("failed", telemetry.error_type_of(e))
+        record_terminal("failed", "invalid_extraction_marker")
+        clear_terminal_retry(data_type)
         return
+
+    purge = await _purge_for_extraction(data, data_type)
+    refresh = await _refresh_for_extraction(data, data_type, purge)
+    await _settle_extraction_complete(message, data, data_type, record_terminal, purge, refresh)
+
+
+async def _handle_file_complete(
+    message: AbstractIncomingMessage,
+    data: dict[str, Any],
+    data_type: str,
+    record_terminal: TerminalRecorder,
+) -> None:
+    """Settle a ``file_complete`` marker: drain this type's batches, mark it done, then ack (or requeue)."""
+    total_processed = data.get("total_processed", 0)
+    logger.info(f"✅ File processing complete for {data_type}! Total records processed: {total_processed}")
+
+    # Flush remaining batches for this data type before cancellation
+    if batch_processor is not None and not await batch_processor.flush_queue(data_type):
+        # The drain gave up with rows still pending (typically a database
+        # outage). Marking the file complete here would cancel the
+        # consumer and let purge_stale_rows delete the very rows those
+        # pending messages were about to refresh, while the service
+        # reports success. Requeue the marker instead — the pending
+        # records stay queued and periodic_flush retries them.
+        logger.error(
+            "❌ Flush incomplete — requeueing file_complete instead of marking the file done",
+            data_type=data_type,
+        )
+        await message.nack(requeue=True)
+        record_terminal("failed", "flush_incomplete")
+        return
+
+    # Mark complete only after flush to prevent premature idle detection
+    completed_files.add(data_type)
+
+    # Schedule consumer cancellation if enabled
+    if CONSUMER_CANCEL_DELAY > 0 and data_type in queues:
+        await schedule_consumer_cancellation(data_type, queues[data_type])
+
+    await message.ack()
+    record_terminal("processed")
+
+
+async def _validate_record(
+    message: AbstractIncomingMessage,
+    data: dict[str, Any],
+    data_type: str,
+    record_terminal: TerminalRecorder,
+) -> bool:
+    """Dead-letter a record missing a usable id or content hash; ``True`` when it may be written."""
+    # Normal message processing - require a non-empty 'id' field.
+    # Falsy (not just absent), matching every sibling site: graphinator.py's
+    # `if not record.get("id")`, both batch processors' `if not data_id`, and the
+    # brainz* consumers. Key-presence alone let `"id": null` through to an INSERT
+    # into a NOT NULL PRIMARY KEY, whose deterministic IntegrityError landed in the
+    # generic handler and was nacked with requeue=True — burning all 20 redeliveries
+    # before dead-lettering — while `"id": ""` silently wrote a junk row keyed on the
+    # empty string and acked it as success.
+    if not data.get("id"):
+        logger.error(
+            "❌ Message missing 'id' field",
+            data_type=data_type,
+            **describe_payload(data, message.body),
+        )
+        await message.nack(requeue=False)
+        record_terminal("failed", "missing_id")
+        return False
+    # `data_id` is a text column. A number reaches SQL as `varchar = smallint`, a
+    # ProgrammingError the shared classifier calls transient, so the record would be retried
+    # as an outage instead of dead-lettered (gm-discogs-sql-loader-39ft).
+    if not isinstance(data["id"], str):
+        logger.error("❌ Message 'id' is not a string", data_type=data_type, id_type=type(data["id"]).__name__)
+        await message.nack(requeue=False)
+        record_terminal("failed", "invalid_id")
+        return False
+    # The content hash gates every write. An empty one would be stored and then match the next
+    # hashless version, freezing the row, so a record without one is dead-lettered here, ahead
+    # of both the batch and non-batch paths (gm-discogs-sql-loader-q90n).
+    sha256 = data.get("sha256")
+    if not isinstance(sha256, str) or not sha256:
+        logger.error("❌ Message missing 'sha256' field", data_type=data_type, id=data["id"])
+        await message.nack(requeue=False)
+        record_terminal("failed", "missing_hash")
+        return False
+    return True
+
+
+async def _hand_off_to_batch(
+    processor: PostgreSQLBatchProcessor,
+    message: AbstractIncomingMessage,
+    data: dict[str, Any],
+    data_type: str,
+    span: Any,
+) -> None:
+    """Give a validated record to the batch processor, which owns its ack, nack and requeue from here."""
+    accepted = await processor.add_message(
+        data_type=data_type,
+        data=data,
+        ack_callback=message.ack,
+        # This delivery's CONSUMER span closes when the handler returns, long
+        # before the batch it joined is written, so the flush span links back to
+        # it instead of nesting under it.
+        span_context=telemetry.span_context_of(span),
+        # requeue=False: this callback nacks permanently-invalid input
+        # (unknown data_type, missing 'id', normalize failure, poison
+        # batch) — send it straight to the DLQ instead of retrying what
+        # cannot succeed. Matches the non-batch validation path above.
+        # Transient failures are held in memory and retried in-process.
+        nack_callback=lambda: message.nack(requeue=False),
+        # A delivery held in PostgreSQL backoff past BATCH_MAX_HOLD_S goes back to the
+        # broker, which redelivers it later. The engine counts those returns from
+        # these headers and dead-letters one past BatchConfig.max_requeues.
+        requeue_callback=lambda: message.nack(requeue=True),
+        headers=getattr(message, "headers", None),
+    )
+
+    # Only update progress tracking when message was actually accepted
+    if accepted and data_type in message_counts:
+        message_counts[data_type] += 1
+        last_message_time[data_type] = time.time()
+    return
+
+
+def _prepare_record(data: dict[str, Any], data_type: str) -> tuple[str, str | None, dict[str, Any]]:
+    """Normalise one record for a single-row write; returns ``(data_id, dump_version, data)``."""
+    data_id: str = data["id"]
+    # An envelope field, never stored in `data` (tableinator.record_version).
+    dump_version = take_dump_version(data)
+
+    # Apply consumer-side normalization (year parsing from date strings)
+    data = normalize_record(data_type, data)
+
+    # Extract record details for logging
+    record_name = None
+    if data_type == "artists":
+        record_name = data.get("name", "Unknown Artist")
+    elif data_type == "labels":
+        record_name = data.get("name", "Unknown Label")
+    elif data_type == "releases":
+        record_name = data.get("title", "Unknown Release")
+    elif data_type == "masters":
+        record_name = data.get("title", "Unknown Master")
+
+    # Log at debug level to reduce noise
+    if record_name:
+        logger.debug(
+            "🔄 Processing record",
+            data_type=data_type[:-1],
+            data_id=data_id,
+            record_name=record_name,
+        )
+    else:
+        logger.debug("🔄 Processing record", data_type=data_type[:-1], data_id=data_id)
+    return data_id, dump_version, data
+
+
+async def _persist_single_record(
+    message: AbstractIncomingMessage,
+    data_type: str,
+    data_id: str,
+    data: dict[str, Any],
+    dump_version: str | None,
+    span: Any,
+) -> None:
+    """Write one record through the shared delivery runner, which settles the delivery."""
 
     # Process record through the shared delivery runner. PostgreSQL policy stays
     # local; the runtime owns the single terminal ack/requeue/reject decision.
@@ -1851,7 +2295,7 @@ async def _process_data_message(message: AbstractIncomingMessage, data_type: str
         if admission is None:
             raise DatabaseUnavailableError("Write admission not initialized")
         async with admission.slot():
-            terminal_outcome = await persistence.persist_record(data_type, data_id, data)
+            terminal_outcome = await persistence.persist_record(data_type, data_id, data, dump_version=dump_version)
         return DeliveryResult(Settlement.ACK, terminal_outcome)
 
     class DeliveryTelemetryObserver:
@@ -1907,6 +2351,80 @@ async def _process_data_message(message: AbstractIncomingMessage, data_type: str
             data_type=data_type,
             error_type=result.error_type,
         )
+
+
+async def _process_data_message(message: AbstractIncomingMessage, data_type: str, span: Any) -> None:
+    message_started = time.perf_counter()
+
+    def record_terminal(outcome: str, error_type: str | None = None) -> None:
+        """Record this delivery's outcome once it reaches a terminal ack/nack.
+
+        Covers both the domain groovemap.pipeline.messages/.message.duration metrics
+        and, since this handler consumes via ``queue.consume`` directly rather than
+        through ``common.process_message_with_retry``, the messaging.client.* metrics
+        that wrapper would otherwise have emitted for free. A message handed to the
+        batch processor (BATCH_MODE) is NOT terminal here — its outcome is recorded by
+        batch_processor.py when the batch it lands in actually flushes.
+        """
+        duration = time.perf_counter() - message_started
+        telemetry.record_message(data_type, outcome, duration)
+        telemetry.record_consumed_message(data_type, duration, error_type)
+
+    if shutdown_requested:
+        # Leave the delivery UNACKED — never nack(requeue=True) here. The
+        # consumer is still subscribed at this point, so a requeue is redelivered
+        # within milliseconds and nacked again, in a hot loop that nothing ends.
+        # Returning without settling lets the connection close requeue them
+        # exactly once, which spends one x-delivery-count.
+        logger.debug("🛑 Shutdown requested, leaving message unacked for redelivery")
+        return
+
+    try:
+        data: dict[str, Any] = loads(message.body)
+
+        if data.get("type") not in ("file_complete", "extraction_complete"):
+            # The first record of the next extraction re-arms progress/stuck detection
+            # and invalidates the previous run's grace-period cancellation timer.
+            completed_files.discard(data_type)
+            extraction_signalled.discard(data_type)
+            pending_cancel = consumer_cancel_tasks.pop(data_type, None)
+            if pending_cancel is not None:
+                pending_cancel.cancel()
+
+        # Check if this is a file completion message
+        if data.get("type") == "file_complete":
+            await _handle_file_complete(message, data, data_type, record_terminal)
+            return
+
+        # Check if this is an extraction completion message
+        if data.get("type") == "extraction_complete":
+            await _handle_extraction_complete(message, data, data_type, record_terminal)
+            return
+
+        if not await _validate_record(message, data, data_type, record_terminal):
+            return
+
+        # If batch mode is enabled, delegate to batch processor
+        if BATCH_MODE and batch_processor is not None:
+            await _hand_off_to_batch(batch_processor, message, data, data_type, span)
+            return
+
+        # Non-batch mode: process individual messages
+        data_id, dump_version, data = _prepare_record(data, data_type)
+
+    except Exception as e:
+        # The decoder's message can quote the offending bytes, so log the class and size only.
+        logger.error(
+            "❌ Failed to parse message",
+            data_type=data_type,
+            error_type=type(e).__name__,
+            payload_bytes=len(message.body),
+        )
+        await message.nack(requeue=False)
+        record_terminal("failed", telemetry.error_type_of(e))
+        return
+
+    await _persist_single_record(message, data_type, data_id, data, dump_version, span)
 
 
 BATCH_STALL_REPORT_INTERVAL_S = 15.0
@@ -2036,10 +2554,12 @@ async def main() -> None:
         durable_refresh_recovery_task, \
         durable_refresh_paused, \
         seen_mode, \
+        version_guard, \
         seen_min_fraction, \
         seen_keeper_interval
 
     # Set up signal handlers for graceful shutdown
+    reset_shutdown_clock()
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)
 
@@ -2052,15 +2572,9 @@ async def main() -> None:
     start_event_loop_monitor()
     logger.info("🚀 Starting GrooveMap discogs-sql-loader with PostgreSQL connection pooling")
 
-    # Add startup delay for dependent services
-    startup_delay = int(os.environ.get("STARTUP_DELAY", "5"))
-    if startup_delay > 0:
-        logger.info(
-            f"⏳ Waiting {startup_delay} seconds for dependent services to start...",
-            startup_delay=startup_delay,
-        )
-        await asyncio.sleep(startup_delay)
-
+    # Read and validate every setting before the start-up delay. The delay exists to let
+    # dependencies come up, so it only applies to a valid configuration; a misconfigured
+    # container fails at once with the same message and exit code. Nothing here connects.
     # Initialize configuration
     try:
         config = TableinatorConfig.from_env()
@@ -2068,11 +2582,11 @@ async def main() -> None:
         logger.error("❌ Configuration error", error=str(e))
         raise StartupFailure("configuration error") from e
 
-    # A previous lifespan with an unconfirmed broker close may still have
-    # callbacks using its pool budget. Never create a competing budget/pool.
-    if connection_pool is not None or isinstance(write_admission, WriteAdmission):
-        raise StartupFailure("previous PostgreSQL writer lifespan did not drain")
-
+    try:
+        startup_delay = int(os.environ.get("STARTUP_DELAY", "5"))
+    except ValueError as e:
+        logger.error("❌ Configuration error", error=str(e))
+        raise StartupFailure("configuration error") from e
     durable_refresh_active = os.environ.get("DERIVED_REFRESH_MODE", "durable").lower() != "inline"
     try:
         requested_seen_mode = configured_mode()
@@ -2086,6 +2600,19 @@ async def main() -> None:
     except ValueError as e:
         logger.error("❌ Invalid PostgreSQL writer admission capacity", error=str(e), configured_pool_max=config.postgres_pool_max_size)
         raise StartupFailure("invalid PostgreSQL writer admission capacity") from e
+
+    # Add startup delay for dependent services
+    if startup_delay > 0:
+        logger.info(
+            f"⏳ Waiting {startup_delay} seconds for dependent services to start...",
+            startup_delay=startup_delay,
+        )
+        await asyncio.sleep(startup_delay)
+
+    # A previous lifespan with an unconfirmed broker close may still have
+    # callbacks using its pool budget. Never create a competing budget/pool.
+    if connection_pool is not None or isinstance(write_admission, WriteAdmission):
+        raise StartupFailure("previous PostgreSQL writer lifespan did not drain")
 
     # Start health server
     health_server = HealthServer(config.health_port, get_health_data)
@@ -2128,6 +2655,9 @@ async def main() -> None:
         # gm-discogs-sql-loader-g77f: read-only as well. Without the schema the loader touches.
         schema_present = requested_seen_mode is not SeenMode.TOUCH and await probe_seen_lists(connection_pool, logger)
         seen_mode = effective_mode(requested_seen_mode, schema_present, logger)
+        # gm-discogs-sql-loader-xiyf: read-only too, and before any consumer starts. Without the
+        # column the guard stays off and the writes name no such column.
+        version_guard = await probe_dump_version_columns(connection_pool, logger)
         # A reset while this service was down (a crash, a restore, an upgrade) is repaired now,
         # before any extraction is consumed, rather than at the type's next terminal signal.
         await keep_seen_lists()
@@ -2135,7 +2665,7 @@ async def main() -> None:
         for data_type in DATA_TYPES:
             await report_purge_vetoes(data_type)
         if durable_refresh_active:
-            durable_refresh_ready = await probe_durable_schema(connection_pool, logger)
+            durable_refresh_ready = await probe_durable_schema(connection_pool, logger, schema_missing_tables)
             if durable_refresh_ready:
                 try:
                     await reconcile_legacy_latches(connection_pool, DATA_TYPES, logger)
@@ -2166,7 +2696,7 @@ async def main() -> None:
             validate_stall_s(BATCH_STALL_S, BATCH_MAX_HOLD_S)
         except ValueError as e:
             raise StartupFailure(str(e)) from e
-        batch_processor = PostgreSQLBatchProcessor(connection_pool, batch_config(), write_admission, seen_mode)
+        batch_processor = PostgreSQLBatchProcessor(connection_pool, batch_config(), write_admission, seen_mode, version_guard)
         logger.info(
             "🚀 Async batch processing enabled",
             batch_size=BATCH_SIZE,
@@ -2294,12 +2824,16 @@ async def main() -> None:
         if durable_refresh_active:
             durable_refresh_recovery_task = asyncio.create_task(durable_recovery_loop())
 
-        logger.info(
-            f"🚀 {SERVICE_NAME} started! Connected to AMQP broker ({len(DATA_TYPES)} fanout exchanges). "
-            f"Consuming from {len(DATA_TYPES)} queues with connection pool "
-            f"(max {config.postgres_pool_max_size} connections). "
-            "Ready to process messages into PostgreSQL. Press CTRL+C to exit"
-        )
+        if consumer_tags:
+            logger.info(
+                f"🚀 {SERVICE_NAME} started! Connected to AMQP broker ({len(DATA_TYPES)} fanout exchanges). "
+                f"Consuming from {len(consumer_tags)} queues with connection pool "
+                f"(max {config.postgres_pool_max_size} connections). "
+                "Ready to process messages into PostgreSQL. Press CTRL+C to exit",
+                consuming_queues=len(consumer_tags),
+            )
+        else:
+            logger.error(not_consuming_message(schema_missing_tables), missing_tables=list(schema_missing_tables))
 
         progress_task = asyncio.create_task(progress_reporter())
 
@@ -2331,72 +2865,61 @@ async def main() -> None:
             # Stop new deliveries FIRST, before the multi-second flush/teardown
             # below: a still-subscribed consumer keeps being handed messages it
             # can only leave unacked.
-            await cancel_all_consumers()
+            # One deadline for the whole teardown, counted from the signal (or from now for an
+            # interrupt), with the telemetry flush's slice kept at the end.
+            shutdown_deadline = begin_shutdown_clock() - SHUTDOWN_TELEMETRY_S
+            await within_shutdown_deadline(cancel_all_consumers(), shutdown_deadline, "cancel consumers")
             if consumer_cancellation_failed:
-                await _reset_durable_broker()
+                await within_shutdown_deadline(_reset_durable_broker(), shutdown_deadline, "reset broker")
 
             if durable_refresh_recovery_task is not None:
-                durable_refresh_recovery_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await durable_refresh_recovery_task
+                await stop_task_within(durable_refresh_recovery_task, shutdown_deadline, "durable refresh recovery")
                 durable_refresh_recovery_task = None
 
             if durable_refresh_worker_task is not None:
-                durable_refresh_worker_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await durable_refresh_worker_task
+                await stop_task_within(durable_refresh_worker_task, shutdown_deadline, "durable refresh worker")
                 durable_refresh_worker_task = None
 
             # Cancel progress reporting
-            progress_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await progress_task
+            await stop_task_within(progress_task, shutdown_deadline, "progress reporter")
 
             # Cancel connection check task
             if connection_check_task:
-                connection_check_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await connection_check_task
+                await stop_task_within(connection_check_task, shutdown_deadline, "queue checker")
                 logger.info("✅ Queue checker task stopped")
 
             # Cancel batch flush task and flush remaining messages
             if batch_flush_task:
-                batch_flush_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await batch_flush_task
+                await stop_task_within(batch_flush_task, shutdown_deadline, "periodic flush")
             if batch_stall_task:
-                batch_stall_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await batch_stall_task
+                await stop_task_within(batch_stall_task, shutdown_deadline, "stall reporter")
             if seen_keeper_task:
-                seen_keeper_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await seen_keeper_task
+                await stop_task_within(seen_keeper_task, shutdown_deadline, "seen list keeper")
             if batch_processor:
                 batch_processor.shutdown()
                 try:
-                    await batch_processor.flush_all()
-                    logger.info("✅ Batch processor flushed and stopped")
+                    flush_budget_s = max(shutdown_deadline - time.monotonic() - SHUTDOWN_CLOSE_RESERVE_S, 0.0)
+                    flushed = await within_shutdown_deadline(batch_processor.flush_for_shutdown(flush_budget_s), shutdown_deadline, "flush")
+                    if flushed:
+                        logger.info("✅ Batch processor flushed and stopped")
                 except Exception as e:
                     logger.warning("⚠️ Error flushing batch processor", error=str(e))
 
             # Cancel any pending consumer cancellation tasks
-            pending_cancellations = list(consumer_cancel_tasks.values())
-            for task in pending_cancellations:
-                task.cancel()
-            if pending_cancellations:
-                await asyncio.gather(*pending_cancellations, return_exceptions=True)
+            for task in list(consumer_cancel_tasks.values()):
+                await stop_task_within(task, shutdown_deadline, "consumer cancel timer")
 
             # Only release the pool budget after transport closure confirms that
             # RabbitMQ has cancelled and joined every callback using this pool.
-            await close_database_after_broker_drain()
+            await within_shutdown_deadline(close_database_after_broker_drain(), shutdown_deadline, "close broker and pool")
 
         # Stop health server
         health_server.stop()
 
     # Force-flush and shut down the meter provider last, so any metrics recorded during
-    # the teardown sequence above still land in the final export.
-    shutdown_telemetry()
+    # the teardown sequence above still land in the final export. Its three calls share what is
+    # left of the grace, so an unreachable collector cannot push the exit past the stop grace.
+    shutdown_telemetry(timeout_s=telemetry_timeout_s())
 
 
 def cli() -> None:

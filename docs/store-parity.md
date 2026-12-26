@@ -79,7 +79,7 @@ a vertex appears, not in what the graph asserts, and every edge naming such an i
 compared in full regardless.
 
 Two more relations the loader owns — `track_credited_on` and `track_by_artist`
-(gm-database-schema-ug3v, gm-discogs-sql-loader-b2a) — are outside the comparison for a
+are outside the comparison for a
 different reason: they were declared for the FastRP embedding pipeline's chw.2 spike after
 this enricher last moved, so there is no Neo4j relationship to read them back from at all.
 `NO_ENRICHER_COUNTERPART` in the suite names both explicitly rather than letting them pass

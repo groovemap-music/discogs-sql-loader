@@ -1,6 +1,6 @@
 # Derived-relation refresh and RabbitMQ acknowledgement budget
 
-Bead `gm-discogs-sql-loader-vd0`, measured 2026-09-20/21.
+Measured 2026-09-20/21.
 
 **Current status:** the durable handoff this report called for is implemented and is the
 default (`DERIVED_REFRESH_MODE=durable`); see
@@ -20,7 +20,7 @@ minus one small final stamp). Flush, purge, signal upsert, latch stamp, pool wai
 broker delivery handling, and contention spend additional time from that same budget.
 
 The deterministic generator at `database-schema`'s
-`docs/spikes/gm-database-schema-9c8.1/generate.py` (seed **20260917**, source revision
+`generate.py` spike script (seed **20260917**, source revision
 `274a84758c53c61e4905c242bdd038f1e3cc9f06`, the loader's dev pin when measured)
 streamed a synthetic catalog into the exact promoted schema. It has 1,000,000 releases,
 120,000 artists, 20,000 labels, 250,000 masters, 60,000 MusicBrainz artists, and
@@ -45,7 +45,7 @@ Reproduce on a disposable database, never one serving the product:
 
 1. Start the digest-pinned container with the settings above; apply this loader's
    pinned `groovemap_schema.initializer._apply_postgres_schema` (the existing
-   `gm-database-schema-gkt.1/run.sh` demonstrates the same startup settings).
+   spike `run.sh` demonstrates the same startup settings).
 2. For each of `artists`, `labels`, `masters`, `releases`, `mb_artists`, and
    `mb_relationships`, pipe `python3 generate.py --target postgres --scale synthetic
    --table <name>` into PostgreSQL `\copy` of, respectively,
@@ -53,7 +53,7 @@ Reproduce on a disposable database, never one serving the product:
    `public.masters(data_id,hash,data)`, `public.releases(data_id,hash,data,media)`,
    `musicbrainz.artists(mbid,name,sort_name,type,gender,begin_date,end_date,ended,area,begin_area,end_area,disambiguation,discogs_artist_id)`,
    and `musicbrainz.relationships(source_mbid,target_mbid,source_entity_type,target_entity_type,relationship_type,begin_date,end_date,ended,attributes)`.
-   The existing `gm-database-schema-9c8.1/load-postgres.sh` shows those exact commands;
+   The existing spike `load-postgres.sh` shows those exact commands;
    omit its `materialize.sql` step because it builds a separate spike namespace.
 3. `VACUUM ANALYZE` the source tables. Set `TEST_DATABASE_URL` to this disposable DB,
    then run `uv run python scripts/prepare-derived-refresh.py` to fill the promoted

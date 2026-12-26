@@ -7,6 +7,7 @@ from psycopg.types.json import Jsonb
 
 from tableinator.graph_writer import purge_document_graph, write_document_graph
 from tableinator.identity import alias_ref, alias_targets, attach_alias_targets
+from tableinator.record_version import DUMP_VERSION_COLUMN, SUPERSEDED, accepts
 from tableinator.seen_list import (
     DEFAULT_MIN_FRACTION,
     STALE_TABLE,
@@ -23,12 +24,82 @@ from tableinator.seen_list import (
 )
 
 
-def _parse_started_at(started_at: str) -> datetime:
+def _record_upsert(data_type: str, *, versioned: bool) -> sql.Composed:
+    """Return the single-record upsert, which reports the row's prior state in one round trip.
+
+    Its `prior` CTE reads the row's hash on the pre-statement snapshot, so it sees the hash the
+    upsert is about to overwrite. The result has one row when the document was already stored:
+    for `releases`, whether only its NULL media was filled, then for every table whether the
+    content changed and, in the versioned spelling, whether the ordering guard refused the record
+    (`tableinator.record_version`). The versioned spelling stores the record's `dump_version` with
+    a content change, gives a versionless row the record's version once, and repeats the guard
+    in the `ON CONFLICT` condition, so a row a newer dump wrote is left untouched.
+    """
+    releases = data_type == "releases"
+    columns = ["hash", "data_id", "data", *(["media"] if releases else []), "gm_item_id"]
+    changed = "{table}.hash != EXCLUDED.hash"
+    assignments = [
+        f"hash = CASE WHEN {changed} THEN EXCLUDED.hash ELSE {{table}}.hash END",
+        f"data = CASE WHEN {changed} THEN EXCLUDED.data ELSE {{table}}.data END",
+        *([f"media = CASE WHEN {changed} OR {{table}}.media IS NULL THEN EXCLUDED.media ELSE {{table}}.media END"] if releases else []),
+        "gm_item_id = EXCLUDED.gm_item_id",
+    ]
+    reported = [
+        *(["COALESCE(prior.prior_hash = %s, false) AND prior.prior_media_is_null"] if releases else []),
+        "prior.prior_hash IS DISTINCT FROM %s",
+    ]
+    condition: sql.Composable = sql.SQL("")
+    if versioned:
+        columns.append(DUMP_VERSION_COLUMN)
+        assignments.append(
+            f"{DUMP_VERSION_COLUMN} = CASE WHEN {changed} THEN EXCLUDED.{DUMP_VERSION_COLUMN} "
+            f"ELSE COALESCE({{table}}.{DUMP_VERSION_COLUMN}, EXCLUDED.{DUMP_VERSION_COLUMN}) END"
+        )
+        reported.append("NOT EXISTS (SELECT 1 FROM upserted)")
+        condition = sql.SQL("WHERE {} ").format(accepts(sql.Identifier(data_type)))
+    prior = "hash AS prior_hash, media IS NULL AS prior_media_is_null" if releases else "hash AS prior_hash"
+    return sql.SQL(
+        "WITH prior AS (SELECT " + prior + " FROM {table} WHERE data_id = %s), "  # noqa: S608 -- module constants only
+        "upserted AS ("
+        "INSERT INTO {table} (" + ", ".join(columns) + ", updated_at) "
+        "VALUES (" + ", ".join("%s" for _column in columns) + ", NOW()) "
+        "ON CONFLICT (data_id) DO UPDATE SET " + ", ".join(assignments) + ", updated_at = NOW() "
+        "{condition}RETURNING 1"
+        ") "
+        "SELECT " + ", ".join(reported) + " FROM prior;"
+    ).format(table=sql.Identifier(data_type), condition=condition)
+
+
+def parse_started_at(started_at: str) -> datetime:
     """Return the extraction's start as an aware datetime; a naive stamp is UTC."""
     started_at_dt = datetime.fromisoformat(started_at)
     if started_at_dt.tzinfo is None:
         started_at_dt = started_at_dt.replace(tzinfo=UTC)
     return started_at_dt
+
+
+def purge_input_defect(data: dict[str, Any], data_type: str) -> str | None:
+    """Return why an `extraction_complete` cannot feed this type's purge, or None if it can.
+
+    Each reason is a property of the message itself, so no redelivery can cure it: the caller
+    refuses the marker to the dead-letter queue rather than requeueing it. A missing
+    `started_at` is not a defect; the purge already skips itself for that (`purge_stale_rows`).
+    """
+    started_at = data.get("started_at")
+    if started_at not in (None, ""):
+        if not isinstance(started_at, str):
+            return "extraction_complete started_at is not a string"
+        try:
+            parse_started_at(started_at)
+        except ValueError:
+            return "extraction_complete started_at is not an ISO 8601 timestamp"
+    record_counts = data.get("record_counts", {})
+    if not isinstance(record_counts, dict):
+        return "extraction_complete record_counts is not an object"
+    record_count = record_counts.get(data_type)
+    if record_count is not None and (isinstance(record_count, bool) or not isinstance(record_count, int) or record_count < 0):
+        return f"extraction_complete record_counts.{data_type} is not a non-negative integer"
+    return None
 
 
 class PostgreSQLRecordPersistence:
@@ -42,6 +113,7 @@ class PostgreSQLRecordPersistence:
         media_resolver: Any,
         seen_mode: SeenMode = SeenMode.TOUCH,
         seen_min_fraction: float = DEFAULT_MIN_FRACTION,
+        version_guard: bool = False,
     ) -> None:
         self.connection_pool = connection_pool
         self.logger = logger
@@ -49,6 +121,8 @@ class PostgreSQLRecordPersistence:
         self.media_resolver = media_resolver
         self.seen_mode = seen_mode
         self.seen_min_fraction = seen_min_fraction
+        # On only once `probe_dump_version_columns` has found the column on every entity table.
+        self.version_guard = version_guard
 
     async def purge_stale_rows(
         self,
@@ -69,7 +143,7 @@ class PostgreSQLRecordPersistence:
             )
             return None
 
-        started_at_dt = _parse_started_at(started_at)
+        started_at_dt = parse_started_at(started_at)
 
         if record_count == 0:
             self.logger.warning(
@@ -282,7 +356,7 @@ class PostgreSQLRecordPersistence:
             async with self.connection_pool.connection() as conn:
                 await conn.set_autocommit(False)
                 async with conn.transaction(), conn.cursor() as cursor:
-                    await start_list(cursor, data_type, _parse_started_at(started_at), self.logger)
+                    await start_list(cursor, data_type, parse_started_at(started_at), self.logger)
         except Exception as error:
             self.logger.error("❌ Could not restart the seen list", data_type=data_type, error_type=type(error).__name__)
 
@@ -291,8 +365,13 @@ class PostgreSQLRecordPersistence:
         data_type: str,
         data_id: str,
         data: dict[str, Any],
+        dump_version: str | None = None,
     ) -> str:
-        """Persist one normalized record and return its telemetry outcome."""
+        """Persist one normalized record and return its telemetry outcome.
+
+        `dump_version` is the producer's, already taken out of `data`; the ordering guard keys on
+        it once the schema carries the column (`tableinator.record_version`).
+        """
         terminal_outcome = "processed"
         # The content-hash gate, answered by the upsert itself. Both statements below read
         # the row's prior hash in a `prior` CTE — evaluated on the pre-statement snapshot,
@@ -323,78 +402,35 @@ class PostgreSQLRecordPersistence:
                     raise RuntimeError(f"resolve_aliases returned no native id for {data_type}: {data_id}")
                 gm_item_id = native_ids[ref]
 
+                sha256: str = data["sha256"]
+                guarded = self.version_guard
+                params: tuple[Any, ...] = (data_id, sha256, data_id, Jsonb(data))
                 if data_type == "releases":
-                    await cursor.execute(  # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
-                        sql.SQL(
-                            "WITH prior AS ("
-                            "SELECT hash AS prior_hash, media IS NULL AS prior_media_is_null "
-                            "FROM {table} WHERE data_id = %s"
-                            "), upserted AS ("
-                            "INSERT INTO {table} (hash, data_id, data, media, gm_item_id, updated_at) "
-                            "VALUES (%s, %s, %s, %s, %s, NOW()) "
-                            "ON CONFLICT (data_id) DO UPDATE "
-                            "SET hash = CASE WHEN {table}.hash != EXCLUDED.hash "
-                            "THEN EXCLUDED.hash ELSE {table}.hash END, "
-                            "data = CASE WHEN {table}.hash != EXCLUDED.hash "
-                            "THEN EXCLUDED.data ELSE {table}.data END, "
-                            "media = CASE WHEN {table}.hash != EXCLUDED.hash OR {table}.media IS NULL "
-                            "THEN EXCLUDED.media ELSE {table}.media END, "
-                            "gm_item_id = EXCLUDED.gm_item_id, "
-                            "updated_at = NOW() "
-                            "RETURNING 1"
-                            ") "
-                            "SELECT COALESCE(prior.prior_hash = %s, false) AND prior.prior_media_is_null, "
-                            "prior.prior_hash IS DISTINCT FROM %s "
-                            "FROM prior;"
-                        ).format(table=sql.Identifier(data_type)),
-                        (
-                            data_id,
-                            data.get("sha256", ""),
-                            data_id,
-                            Jsonb(data),
-                            Jsonb(self.media_resolver(data)),
-                            gm_item_id,
-                            data.get("sha256", ""),
-                            data.get("sha256", ""),
-                        ),
-                    )
-                    prior_state = await cursor.fetchone()
-                    if prior_state is None:
-                        content_changed = True
-                    else:
+                    params = (*params, Jsonb(self.media_resolver(data)))
+                params = (*params, gm_item_id, *((dump_version,) if guarded else ()))
+                params = (*params, *((sha256,) if data_type == "releases" else ()), sha256)
+                await cursor.execute(  # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
+                    _record_upsert(data_type, versioned=guarded), params
+                )
+                prior_state = await cursor.fetchone()
+                if prior_state is not None:
+                    changed_at = 0
+                    if data_type == "releases":
                         if prior_state[0] is True:
                             terminal_outcome = "media_backfilled"
-                        content_changed = bool(prior_state[1])
-                else:
-                    await cursor.execute(  # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
-                        sql.SQL(
-                            "WITH prior AS ("
-                            "SELECT hash AS prior_hash FROM {table} WHERE data_id = %s"
-                            "), upserted AS ("
-                            "INSERT INTO {table} (hash, data_id, data, gm_item_id, updated_at) "
-                            "VALUES (%s, %s, %s, %s, NOW()) "
-                            "ON CONFLICT (data_id) DO UPDATE "
-                            "SET hash = CASE WHEN {table}.hash != EXCLUDED.hash "
-                            "THEN EXCLUDED.hash ELSE {table}.hash END, "
-                            "data = CASE WHEN {table}.hash != EXCLUDED.hash "
-                            "THEN EXCLUDED.data ELSE {table}.data END, "
-                            "gm_item_id = EXCLUDED.gm_item_id, "
-                            "updated_at = NOW() "
-                            "RETURNING 1"
-                            ") "
-                            "SELECT prior.prior_hash IS DISTINCT FROM %s FROM prior;"
-                        ).format(table=sql.Identifier(data_type)),
-                        (
-                            data_id,
-                            data.get("sha256", ""),
-                            data_id,
-                            Jsonb(data),
-                            gm_item_id,
-                            data.get("sha256", ""),
-                        ),
-                    )
-                    prior_row = await cursor.fetchone()
-                    content_changed = prior_row is None or bool(prior_row[0])
+                        changed_at = 1
+                    content_changed = bool(prior_state[changed_at])
+                    if guarded and prior_state[changed_at + 1] is True:
+                        # The ordering guard refused it: a newer dump wrote this row. Nothing
+                        # else is written either — not its aliases, graph rows or seen entry,
+                        # which would bring back what the newer dump dropped.
+                        self.logger.info(
+                            "⏭️ Skipped a record older than the stored row",
+                            data_type=data_type,
+                            data_id=data_id,
+                            dump_version=dump_version,
+                        )
+                        return SUPERSEDED
 
                 # Identifier aliases (ADR 0011): the same attach the batch path makes, one
                 # record at a time, after the upsert and on this connection, so the aliases and

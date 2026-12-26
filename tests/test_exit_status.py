@@ -133,3 +133,52 @@ def test_signal_before_amqp_connected_exits_0() -> None:
             cli()  # a stop requested during startup is not a failed start
     finally:
         tableinator_module.shutdown_requested = False
+
+
+def _sleep_probe() -> tuple[AsyncMock, Any]:
+    sleep = AsyncMock()
+    return sleep, patch("tableinator.tableinator.asyncio.sleep", sleep)
+
+
+@pytest.mark.parametrize(
+    "env_change",
+    [
+        {"POSTGRES_HOST": None},
+        {"HEALTH_PORT": "abc"},
+        {"STARTUP_DELAY": "soon"},
+        {"POSTGRES_POOL_MAX_SIZE": "3", "POSTGRES_POOL_MIN_SIZE": "1"},
+        {"SEEN_MIN_FRACTION": "nope"},
+    ],
+)
+def test_bad_configuration_fails_before_the_startup_delay(env_change: dict[str, str | None]) -> None:
+    """A misconfigured container exits 1 at once; the dependency wait never starts and nothing connects."""
+    env = {**REQUIRED_ENV, "STARTUP_DELAY": "5"}
+    for key, value in env_change.items():
+        if value is None:
+            env.pop(key, None)
+        else:
+            env[key] = value
+    sleep, sleep_patch = _sleep_probe()
+    pool = MagicMock()
+    pool_patch = patch("tableinator.tableinator.AsyncPostgreSQLPool", return_value=pool)
+    code, _ = _run_cli(env, sleep_patch, pool_patch)
+    assert code == 1
+    sleep.assert_not_called()
+    pool.initialize.assert_not_called()
+
+
+def test_valid_configuration_still_waits_the_startup_delay_then_connects() -> None:
+    sleep, sleep_patch = _sleep_probe()
+    manager = MagicMock()
+    manager.connect = AsyncMock(side_effect=OSError("broker down"))
+    code, _ = _run_cli(
+        {**REQUIRED_ENV, "STARTUP_DELAY": "5"},
+        sleep_patch,
+        _pool_ok(),
+        patch("tableinator.tableinator.probe_latch_relation", AsyncMock(return_value=None)),
+        patch("tableinator.tableinator.probe_durable_schema", AsyncMock(return_value=False)),
+        patch("tableinator.tableinator.AsyncResilientRabbitMQ", return_value=manager),
+    )
+    assert code == 1
+    assert sleep.await_args_list[0].args == (5,)
+    manager.connect.assert_awaited()

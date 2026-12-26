@@ -32,7 +32,7 @@ SQLSTATE class 54 is a permanent `OperationalError`, and `BatchPolicy.max_hold_s
 
 | Consumer-owned reference | Previous published pin | Reconciled canonical pin | Evidence |
 | --- | --- | --- | --- |
-| Runtime API in `pyproject.toml`, `uv.lock`, wheel guard, and this attestation | `264e1d84c7165525844d3b1210179cfbf72a61f2` exported `common.delivery.DeliveryAdmission`; producer PR #21 and reviewed loader lineage `gm-discogs-sql-loader-h1t3` renamed the public type to `common.WriteAdmission` at `40d799c6ae0cd9b11b524f7477642a5c14f5f8f2`, tree `d65554a74551c653b1a8e0943fedbfa903b19015` | `6d0425f908e01a446b040e2993045e2afe30460e`, tree `abec17ef8df697bdb3b0495ac6186315d69f6b56` | Reviewed runtime handler-lifetime and bounded-drain extension; same `WriteAdmission` class, no alias or second admission implementation |
+| Runtime API in `pyproject.toml`, `uv.lock`, wheel guard, and this attestation | `264e1d84c7165525844d3b1210179cfbf72a61f2` exported `common.delivery.DeliveryAdmission`; producer PR #21 and the reviewed loader change renamed the public type to `common.WriteAdmission` at `40d799c6ae0cd9b11b524f7477642a5c14f5f8f2`, tree `d65554a74551c653b1a8e0943fedbfa903b19015` | `6d0425f908e01a446b040e2993045e2afe30460e`, tree `abec17ef8df697bdb3b0495ac6186315d69f6b56` | Reviewed runtime handler-lifetime and bounded-drain extension; same `WriteAdmission` class, no alias or second admission implementation |
 
 The schema producer's immutable source remains `244cb2ba40d8dd80717bcbd5315049896662c99f`;
 its generated bindings and producer-owned persistence contracts are unchanged. The schema
@@ -49,7 +49,7 @@ acked or dropped by this path. A working type spares the batch it is about to wr
 - The bound is checked before every batch of a drain, and `run_periodic` flushes every
   `POSTGRES_BATCH_FLUSH_INTERVAL` seconds. `BatchConfig` rejects any setting where
   `max_hold_s + 2 × (max_write_s + 5 s) + flush_interval + backoff_max` (30 s default) reaches the
-  1800 s lux `consumer_timeout`. The loader sets `max_pending` to prefetch × 4, because QoS is per
+  1800 s reference-deployment `consumer_timeout`. The loader sets `max_pending` to prefetch × 4, because QoS is per
   consumer, so every delivery can reach a slot: one past capacity would go back unwritten when its
   hold ends, spending a requeue.
   A write that is still blocked when the check is due can delay it further; the engine has no write timeout.
@@ -96,6 +96,15 @@ purging, the dead-letter purge veto, and batch/non-batch RabbitMQ QoS. A lifecyc
 by consumers belongs in `common.delivery` or `common.batch`; this repository should then update
 its immutable runtime pin instead of growing another queue or settlement implementation.
 
+A record whose `id` is not a string is rejected to the DLQ before it is batched (`invalid_id`):
+`data_id` is a text column, and a number would reach SQL as `varchar = smallint`. The shared
+classifier calls a `ProgrammingError`, `TypeError`, `KeyError` or `AttributeError` transient,
+because a schema or code defect raises them for every record alike. One record's own values can
+raise them too, so the batch sink bisects a batch that fails with one and dead-letters a record
+that fails alone, but only when a neighbour in the same flush wrote. A flush in which no record
+wrote is retried whole, and a missing table, column, type or schema, or a missing privilege, is
+never blamed on a record.
+
 Verification commands:
 
 ```bash
@@ -111,8 +120,8 @@ RabbitMQ image with a 2 s `consumer_timeout`. `test-integration` includes it, so
 
 `test-admission-integration` starts its own PostgreSQL and RabbitMQ containers, disables
 RabbitMQ channel-global QoS in the broker configuration, and exercises all four entity queues
-under concurrent load plus consumer cancel/re-subscribe. It is separate from the default,
-service-free check.
+under concurrent load plus consumer cancel/re-subscribe. It is outside the default,
+service-free check, but `test-integration` includes it, so CI runs it.
 
 The PostgreSQL lane exercises the shared-engine batch path and the `run_delivery` non-batch path
 against a disposable PostgreSQL 19 service, including outcome sets, transient recovery, poison

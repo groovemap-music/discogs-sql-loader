@@ -23,10 +23,12 @@ from common import WriteAdmission, normalize_record
 from common.batch import DEFAULT_MAX_WRITE_S, WRITE_CANCEL_GRACE_S, AsyncBatchEngine, BatchItemResult, BatchPolicy
 from common.delivery import DeliveryResult, FailureKind, Settlement
 from common.postgres_resilient import PostgreSQLFailureClassifier
+from psycopg import ProgrammingError
 
 from tableinator import telemetry
 from tableinator.batch_writer import BatchWriteResult, PostgreSQLBatchWriter
 from tableinator.media import media_for_release
+from tableinator.record_version import SUPERSEDED, take_dump_version
 from tableinator.seen_list import SeenMode
 
 
@@ -48,6 +50,10 @@ DEFAULT_MAX_REQUEUES = 60
 # still settling, and a quiet queue has no old head. Health reports unhealthy within this bound of
 # the last settlement (or of the stuck delivery's arrival, if that came later).
 DEFAULT_STALL_S = 300.0
+# Consecutive retries of one type's batch, or nacks of one type's terminal marker, after which health
+# reports unhealthy. A retry loop can spin without ever tripping the stall bound above, because a
+# record that keeps being nacked and redelivered keeps "settling"; the count is the signal that holds.
+DEFAULT_RETRY_UNHEALTHY_THRESHOLD = 3
 
 
 def validate_stall_s(stall_s: float, max_hold_s: float | None) -> float:
@@ -133,6 +139,8 @@ class PendingMessage:
     sha256: str
     ack_callback: Callable[[], Awaitable[None] | None]
     nack_callback: Callable[[], Awaitable[None] | None]
+    # The producer's `dump_version`, taken out of `data`; the ordering guard keys on it.
+    dump_version: str | None = None
     received_at: float = field(default_factory=time.time)
     telemetry_started_at: float = field(default_factory=time.perf_counter)
     span_context: Any = None
@@ -190,6 +198,8 @@ class PostgreSQLBatchObserver:
         # held record that goes back to the broker and comes back is the same wait. Set on the first
         # REQUEUE (back-dated to when that delivery was accepted), cleared on ACK or REJECT.
         self.held_since: dict[str, float | None] = dict.fromkeys(DATA_TYPES)
+        # Consecutive in-process batch retries per type, reset when any record of the type is acked or rejected.
+        self.consecutive_retries = dict.fromkeys(DATA_TYPES, 0)
         self._states: dict[str, _FlushState] = {}
         self._had_dlq_nacks = dict.fromkeys(DATA_TYPES, False)
         self.processed_counts = dict.fromkeys(DATA_TYPES, 0)
@@ -238,6 +248,8 @@ class PostgreSQLBatchObserver:
             self._states.pop(key, None)
 
     def retry(self, *, key: str, kind: FailureKind, attempt: int, delay_s: float, span: Any) -> None:
+        if key in self.consecutive_retries:
+            self.consecutive_retries[key] += 1
         state = self._states[key]
         if state.error is not None:
             telemetry.mark_span_error(span, state.error)
@@ -247,6 +259,9 @@ class PostgreSQLBatchObserver:
                 data_type=key,
                 attempt=attempt,
                 backoff_seconds=round(delay_s, 3),
+                error_type=type(state.error).__name__ if state.error is not None else None,
+                sqlstate=getattr(state.error, "sqlstate", None),
+                record_ids=state.record_ids[:10],
             )
         else:
             logger.warning(
@@ -282,6 +297,7 @@ class PostgreSQLBatchObserver:
         else:
             self.last_settled_at[entity] = time.monotonic()
             self.held_since[entity] = None
+            self.consecutive_retries[entity] = 0
         error = state.error if state is not None else None
         if result.settlement is Settlement.ACK:
             outcome = result.outcome
@@ -352,6 +368,34 @@ class PostgreSQLBatchObserver:
         self._had_dlq_nacks[data_type] = False
 
 
+# ProgrammingError SQLSTATEs that name the schema, the database or the role, never one record: a
+# missing table, column, type or schema, or a missing privilege, fails every record that reaches it.
+_SYSTEMIC_PROGRAMMING_SQLSTATES = frozenset({"42501", "42P01", "42703", "42704", "3F000", "3D000"})
+
+
+def is_record_suspect(error: BaseException) -> bool:
+    """Whether a failure the shared classifier calls transient may still be one record's own.
+
+    A ``ProgrammingError`` such as ``varchar = smallint`` (a record's value of the wrong type), and a
+    ``TypeError``, ``KeyError`` or ``AttributeError`` from the writer reading a record's fields, fail
+    the same way on every retry. They are transient to the shared classifier because a schema or code
+    defect raises them for every record alike, and dead-lettering a whole entity for that would lose
+    data. :meth:`PostgreSQLBatchSink._isolate` tells the two apart: it rejects such a record only when
+    it failed alone and a neighbour in the same flush wrote.
+    """
+    if isinstance(error, ProgrammingError):
+        return getattr(error, "sqlstate", None) not in _SYSTEMIC_PROGRAMMING_SQLSTATES
+    return isinstance(error, (TypeError, KeyError, AttributeError))
+
+
+@dataclass(frozen=True)
+class _Suspect:
+    """A record that failed alone with a record-suspect error, rejected only if a neighbour wrote."""
+
+    message: PendingMessage
+    error: Exception
+
+
 class PostgreSQLBatchSink:
     """Adapt the repository-owned PostgreSQL writer to the runtime BatchSink port."""
 
@@ -363,7 +407,7 @@ class PostgreSQLBatchSink:
         try:
             result = await self._processor._process_batch(key, list(payloads))
         except Exception as error:
-            if len(payloads) > 1 and PostgreSQLFailureClassifier()(error) is FailureKind.DETERMINISTIC:
+            if len(payloads) > 1 and self._isolatable(error):
                 return await self._isolate(key, list(payloads), error)
             self._observer.write_failed(key, error, [m.data_id for m in payloads])
             raise
@@ -373,46 +417,72 @@ class PostgreSQLBatchSink:
         self._observer.write_result(key, result)
         return [BatchItemResult(Settlement.ACK, self._outcome(message, result)) for message in payloads]
 
+    @staticmethod
+    def _isolatable(error: BaseException) -> bool:
+        return PostgreSQLFailureClassifier()(error) is FailureKind.DETERMINISTIC or is_record_suspect(error)
+
     async def _isolate(self, key: str, payloads: list[PendingMessage], error: Exception) -> list[BatchItemResult]:
-        """Narrow a deterministic batch failure to the offending record(s).
+        """Narrow a failed batch to the offending record(s).
 
         The failed transaction rolled back whole, so bisecting rewrites nothing twice.
         Healthy records are committed and acked; only the records that fail on their
-        own are rejected to the DLQ. Transient failures during isolation propagate so
-        the shared engine retries the whole batch without dead-lettering anything.
+        own are rejected to the DLQ. A record that fails alone with a deterministic
+        error is rejected outright. One that fails alone with a record-suspect error
+        (:func:`is_record_suspect`) is rejected only when a neighbour in this flush
+        wrote, which shows the schema, the role and the writer are sound; when none
+        did, its error propagates as the transient failure it may be. Transient
+        failures during isolation propagate so the shared engine retries the whole
+        batch without dead-lettering anything.
         """
+        outcomes = await self._bisect(key, payloads, error)
+        suspects = [outcome for outcome in outcomes if isinstance(outcome, _Suspect)]
+        if suspects and not any(isinstance(outcome, BatchItemResult) and outcome.settlement is Settlement.ACK for outcome in outcomes):
+            first = suspects[0].error
+            self._observer.write_failed(key, first, [m.data_id for m in payloads])
+            raise first
+        return [self._reject(key, outcome.message, outcome.error) if isinstance(outcome, _Suspect) else outcome for outcome in outcomes]
+
+    async def _bisect(self, key: str, payloads: list[PendingMessage], error: Exception) -> list[BatchItemResult | _Suspect]:
         if len(payloads) == 1:
             message = payloads[0]
-            self._observer.write_failed(key, error, [message.data_id])
-            logger.error(
-                "☠️ Record dead-lettered after deterministic PostgreSQL failure",
-                data_type=key,
-                record_id=message.data_id,
-                sqlstate=getattr(error, "sqlstate", None),
-                error_type=type(error).__name__,
-                error=str(error)[:300],
-            )
-            return [BatchItemResult(Settlement.REJECT, "poison")]
+            if PostgreSQLFailureClassifier()(error) is FailureKind.DETERMINISTIC:
+                return [self._reject(key, message, error)]
+            return [_Suspect(message, error)]
         middle = len(payloads) // 2
-        results: list[BatchItemResult] = []
+        results: list[BatchItemResult | _Suspect] = []
         for half in (payloads[:middle], payloads[middle:]):
             try:
                 outcome = await self._processor._process_batch(key, half)
             except Exception as half_error:
-                if PostgreSQLFailureClassifier()(half_error) is not FailureKind.DETERMINISTIC:
+                if not self._isolatable(half_error):
                     self._observer.write_failed(key, half_error)
                     raise
-                results.extend(await self._isolate(key, half, half_error))
+                results.extend(await self._bisect(key, half, half_error))
             else:
                 self._observer.write_result(key, outcome)
                 results.extend(BatchItemResult(Settlement.ACK, self._outcome(m, outcome)) for m in half)
         return results
 
+    def _reject(self, key: str, message: PendingMessage, error: Exception) -> BatchItemResult:
+        self._observer.write_failed(key, error, [message.data_id])
+        logger.error(
+            "☠️ Record dead-lettered after a PostgreSQL failure of its own",
+            data_type=key,
+            record_id=message.data_id,
+            sqlstate=getattr(error, "sqlstate", None),
+            error_type=type(error).__name__,
+            error=str(error)[:300],
+        )
+        return BatchItemResult(Settlement.REJECT, "poison")
+
     @staticmethod
     def _outcome(message: PendingMessage, result: BatchWriteResult) -> str:
         # Preserve the established telemetry precedence. Native-identity backfills
         # remain an independently reported result set, but because they are a subset
-        # of hash-unchanged rows their delivery outcome is still ``skipped``.
+        # of hash-unchanged rows their delivery outcome is still ``skipped``. A record older
+        # than the stored row wrote nothing, which is its own outcome.
+        if message.data_id in result.superseded_ids:
+            return SUPERSEDED
         if message.data_id in result.media_backfilled_ids:
             return "media_backfilled"
         if message.data_id in result.unchanged_ids:
@@ -429,10 +499,12 @@ class PostgreSQLBatchProcessor:
         config: BatchConfig | None = None,
         admission: WriteAdmission | None = None,
         seen_mode: SeenMode = SeenMode.TOUCH,
+        version_guard: bool = False,
     ) -> None:
         self.connection_pool = connection_pool
         self.admission = admission
         self.seen_mode = seen_mode
+        self.version_guard = version_guard
         self.config = config or BatchConfig()
         env_batch_size = os.environ.get("POSTGRES_BATCH_SIZE")
         if env_batch_size:
@@ -504,6 +576,19 @@ class PostgreSQLBatchProcessor:
         if not data_id:
             logger.error("❌ Message missing 'id' field", data_type=data_type)
             return await reject("missing_id")
+        if not isinstance(data_id, str):
+            # `data_id` is a text column. A number would reach SQL as `varchar = smallint`, which the
+            # shared classifier calls transient, holding the record and every one behind it.
+            logger.error("❌ Message 'id' is not a string", data_type=data_type, id_type=type(data_id).__name__)
+            return await reject("invalid_id")
+        sha256 = data.get("sha256")
+        if not isinstance(sha256, str) or not sha256:
+            # The hash is the change gate: an empty one would be stored and then match the next
+            # hashless version, so a changed record would be acked as unchanged and its row frozen.
+            logger.error("❌ Message missing 'sha256' field", data_type=data_type, id=data_id)
+            return await reject("missing_hash")
+        # An envelope field, never stored in `data` (tableinator.record_version).
+        dump_version = take_dump_version(data)
         try:
             normalized_data = normalize_record(data_type, data)
         except Exception as error:
@@ -514,7 +599,8 @@ class PostgreSQLBatchProcessor:
             data_type=data_type,
             data_id=data_id,
             data=normalized_data,
-            sha256=data.get("sha256", ""),
+            sha256=sha256,
+            dump_version=dump_version,
             ack_callback=ack_callback,
             nack_callback=nack_callback,
             telemetry_started_at=started,
@@ -540,7 +626,7 @@ class PostgreSQLBatchProcessor:
         return True
 
     async def _process_batch(self, data_type: str, messages: list[PendingMessage]) -> BatchWriteResult:
-        writer = PostgreSQLBatchWriter(self.connection_pool, logger, media_for_release, self.admission, self.seen_mode)
+        writer = PostgreSQLBatchWriter(self.connection_pool, logger, media_for_release, self.admission, self.seen_mode, self.version_guard)
         return await writer.process_batch(data_type, messages)
 
     async def flush_queue(self, data_type: str) -> bool:
@@ -566,6 +652,35 @@ class PostgreSQLBatchProcessor:
     async def flush_all(self) -> bool:
         results = await asyncio.gather(*(self.flush_queue(data_type) for data_type in DATA_TYPES))
         return all(results)
+
+    async def flush_for_shutdown(self, timeout_s: float, cancel_wait_s: float = 1.0) -> bool:
+        """Write what can be written within ``timeout_s`` and leave the rest unsettled.
+
+        ``flush_all`` retries a failing type with backoff (1 + 2 + 4 + 8 + 16 s at the defaults), which
+        is right while the service runs and wrong at shutdown: the sleeps outlast Docker's stop grace
+        and gain nothing, because a delivery that stays unsettled goes back to RabbitMQ when the
+        connection closes. This makes one attempt per type and no sleeps. A flush still running at
+        the deadline is cancelled; its write's transaction rolls back, nothing is acked or nacked for
+        it, and the deliveries stay unacked for the broker to redeliver. Returns True only if no
+        type was left unsettled.
+        """
+        flushes = [asyncio.ensure_future(self._engine.flush(data_type)) for data_type in DATA_TYPES]
+        _, pending = await asyncio.wait(flushes, timeout=max(timeout_s, 0.0))
+        for flush in pending:
+            flush.cancel()
+        if pending:
+            await asyncio.wait(pending, timeout=max(cancel_wait_s, 0.0))
+        settled = True
+        for flush in flushes:
+            if not flush.done() or flush.cancelled() or flush.exception() is not None or flush.result() is not True:
+                settled = False
+        if not settled:
+            logger.warning(
+                "⚠️ Shutdown flush left deliveries unsettled; they stay unacked and RabbitMQ redelivers them",
+                pending=self._snapshot()["pending"],
+                timed_out=len(pending),
+            )
+        return settled
 
     async def periodic_flush(self) -> None:
         await self._engine.run_periodic()
@@ -623,6 +738,10 @@ class PostgreSQLBatchProcessor:
             )
             telemetry.record_batch_stall(data_type, data_type in stalled, age)
         return stalled
+
+    def consecutive_retries(self) -> dict[str, int]:
+        """Consecutive batch retries per type since a record of that type last settled; zero when none."""
+        return dict(self._observer.consecutive_retries)
 
     def had_dlq_nacks(self, data_type: str) -> bool:
         return self._observer.had_dlq_nacks(data_type)

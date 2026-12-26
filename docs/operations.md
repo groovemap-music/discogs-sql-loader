@@ -78,9 +78,10 @@ preferred for deployed containers.
 | `POSTGRES_BATCH_MODE` | `true` | Enable transactional batch writes |
 | `POSTGRES_BATCH_SIZE` | `100` | Records that trigger a batch flush |
 | `POSTGRES_BATCH_FLUSH_INTERVAL` | `5.0` seconds | Time that triggers a batch flush |
-| `POSTGRES_BATCH_MAX_HOLD_S` | `1500` seconds | Longest a delivery waits in the loader, counted from when it arrived, whether queued or waiting for capacity, before it is returned to RabbitMQ with `requeue=True`. Startup rejects values where hold + 2 × (`POSTGRES_BATCH_MAX_WRITE_S` + 5 s) + flush interval + `backoff_max` (30 s) reach the 1800 s lux `consumer_timeout`, which at the defaults means a hold below 1515 s. Together with `POSTGRES_BATCH_MAX_REQUEUES` this sets the outage the loader survives: 61 holds, about 25.4 hours at 1500 s. See `docs/shared-delivery-runtime.md`. |
+| `POSTGRES_BATCH_MAX_HOLD_S` | `1500` seconds | Longest a delivery waits in the loader, counted from when it arrived, whether queued or waiting for capacity, before it is returned to RabbitMQ with `requeue=True`. Startup rejects values where hold + 2 × (`POSTGRES_BATCH_MAX_WRITE_S` + 5 s) + flush interval + `backoff_max` (30 s) reach the 1800 s reference-deployment `consumer_timeout`, which at the defaults means a hold below 1515 s. Together with `POSTGRES_BATCH_MAX_REQUEUES` this sets the outage the loader survives: 61 holds, about 25.4 hours at 1500 s. See `docs/shared-delivery-runtime.md`. |
 | `POSTGRES_BATCH_MAX_WRITE_S` | `120` seconds | Longest one batch write may run before it is cancelled and counted as a transient failure, so a frozen PostgreSQL cannot outlast the hold. Keep it above the longest legitimate write. A write that runs past it is retried at half the batch size. |
 | `POSTGRES_BATCH_STALL_S` | `300` seconds | Must be positive and below `POSTGRES_BATCH_MAX_HOLD_S`; startup fails otherwise. `/health` reports `unhealthy` (the type appears under `stalled_batches`) when a data type's oldest unwritten record has waited longer than this **and** nothing of that type has been acked or rejected for as long. Only an ack or reject is progress: a record held through a PostgreSQL outage and returned to RabbitMQ keeps its wait across every requeue, so health stays `unhealthy` until a row is written. A deep queue behind slow flushes that keep settling does not trip it. Each data type consumes on its own AMQP channel, so a channel the broker closes restarts that one consumer and leaves the other three attached. Metrics: `groovemap.pipeline.batch.stalled` (1 or 0) and `groovemap.pipeline.batch.oldest_unsettled_age` (seconds) per `entity`, every 15 s, and the counter `groovemap.pipeline.batch.requeued` by `entity` and `reason` (`held_timeout`, `delivery_lost`). |
+| `POSTGRES_HEALTH_RETRY_THRESHOLD` | `3` | Consecutive failures after which `/health` reports `unhealthy` for a data type: terminal-marker (`extraction_complete`) nacks, or in-process batch retries, counted per type and reset when the marker settles or a record of that type is acked or rejected. Unlike `POSTGRES_BATCH_STALL_S` it catches a loop that keeps settling, such as a marker nacked again and again. The body's `retry_loops` names each such type with its `terminal_marker_nacks` and `batch_retries`; `terminal_retry` shows the backed-off pause. Values below 1 are treated as 1. |
 | `POSTGRES_BATCH_MAX_REQUEUES` | `60` | Times a held delivery goes back to RabbitMQ before it is dead-lettered instead, counted from the broker's `x-acquired-count`. Restarts and channel closes spend the same count. Must be at least 1. See `docs/shared-delivery-runtime.md`. |
 
 ### Lifecycle and health
@@ -88,6 +89,7 @@ preferred for deployed containers.
 | Variable | Required/default | Purpose |
 | --- | --- | --- |
 | `CONSUMER_CANCEL_DELAY` | `300` seconds | Grace period after `file_complete`; `0` disables cancellation |
+| `SHUTDOWN_GRACE_S` | `8` seconds | Total time the teardown after SIGTERM may take, from 2 to 600. Other values fail at start. See [Stopping the loader](#stopping-the-loader). |
 | `QUEUE_CHECK_INTERVAL` | `3600` seconds | Poll interval after all queues become idle |
 | `STUCK_CHECK_INTERVAL` | `30` seconds | Consumer recovery check interval. A consumer must be missing on two consecutive checks before the connection is rebuilt |
 | `STARTUP_IDLE_TIMEOUT` | `30` seconds | Delay before entering quiet idle mode |
@@ -95,6 +97,8 @@ preferred for deployed containers.
 | `HEALTH_PORT` | `8002` | Health server port; `8002` is the role port, the one fixed health port shared by every SQL loader. An invalid value (non-numeric or outside `1`-`65535`) fails startup with a configuration error instead of falling back |
 | `STARTUP_DELAY` | `5` seconds | Delay before dependency initialization |
 | `PURGE_MAX_DELETE_FRACTION` | `0.90` | Refuse cleanup at or above this fraction |
+| `TERMINAL_RETRY_BASE_S` | `5` seconds | First wait before a type whose `extraction_complete` failed to purge or refresh is resubscribed; it doubles per consecutive failure |
+| `TERMINAL_RETRY_MAX_S` | `300` seconds | Longest such wait |
 
 ### Reload seen lists
 
@@ -155,6 +159,17 @@ An `extraction_complete` delivery flushes all pending data before guarded stale-
 cleanup. Cleanup is skipped when a message for that entity is in its dead-letter queue or
 when the deletion would meet or exceed `PURGE_MAX_DELETE_FRACTION` of a non-empty table.
 
+A marker whose purge inputs cannot be parsed (a `started_at` that is not an ISO 8601 string, a
+`record_counts` that is not an object, or a count for the type that is not a non-negative
+integer) is refused to the type's DLQ and recorded in `derived_relation_refresh_last_refused`,
+because every redelivery would fail the same way. A missing `started_at` still only skips the
+purge. Any other failure of the purge, of recording its veto, or of the inline derived-relation
+refresh cancels that one type's consumer, waits for the broker's cancel-ok, and only then
+requeues the marker. The type resubscribes after `TERMINAL_RETRY_BASE_S`, doubling per
+consecutive failure up to `TERMINAL_RETRY_MAX_S`; the other types keep consuming. A nack does not
+spend `x-delivery-limit`, so without the pause the marker would come straight back and fail again,
+thousands of times a second, forever.
+
 The veto reads three sources, so it survives a restart and covers dead letters the broker made
 itself: this run's rejections in memory, the depth of the entity's `.dlq` on the broker, and
 `loader_extraction_latch.purge_vetoed` for this extraction. If the broker cannot be read, the
@@ -165,7 +180,13 @@ the DLQ is empty. Deal with it only after that run's `extraction_complete` has s
 what holds the veto across a restart until the signal records it on the latch, so clearing it earlier,
 with a restart in between, loses the veto. Look at what is there first, then do one of these:
 
-- Replay the records once the cause is fixed, so their rows refresh. No GrooveMap tool does this. Use
+- Replay the records once the cause is fixed, so their rows refresh. **Check the startup log first.**
+  While it says `Out-of-order guard disabled`, a replay is safe only before the next dump's records
+  for that entity arrive: a dead letter replayed after them writes last month's record over this
+  month's row and refreshes its `updated_at`, so the purge keeps it too. Purge such a DLQ instead.
+  With `Out-of-order guard enabled`, a record older than its stored row is acknowledged without
+  writing anything (outcome `superseded`), so a late replay is harmless. See
+  [Record ordering](database-schema.md#record-ordering). No GrooveMap tool does the replay. Use
   a shovel from the `.dlq` to the entity's live queue, or the RabbitMQ management UI's move-messages
   action on the `.dlq`. Both need the `rabbitmq_shovel` plugin, and the UI action also needs
   `rabbitmq_shovel_management`; the deployment does not enable them, so enable them first.
@@ -183,7 +204,7 @@ or a record is rejected in every dump, and stale rows for that entity are not cl
 right to hold: it protects live rows. Read the entity's `.dlq` and find why the records fail. Fix the
 cause and replay them, or clear the DLQ if they are not wanted, as above. The next extraction then
 purges and the gauge returns to 0. A single veto followed by a clean purge does not reach the threshold.
-Until the Grafana rule lands (`gm-deployment-xnd8`), this error line is the alert, and nothing pages:
+Until the Grafana rule lands, this error line is the alert, and nothing pages:
 watch for it after each extraction.
 
 This loader requires the `purge_vetoed` column. Ship the `database-schema` release carrying it
@@ -253,7 +274,7 @@ for it, logging `Re-opened a seen list that had lost its registry row` at warnin
 `opened_at`. That stamp is the database's `now()`, so an extraction already running still finds
 the list not intact and still refuses, while every extraction that begins more than the
 15-minute clock margin later finds it intact. Before this, only the type's next
-`extraction_complete` re-opened the list. lux's December 2026 reload lost its proof that way: the
+`extraction_complete` re-opened the list. The reference deployment's December 2026 reload lost its proof that way: the
 2026-11-30 PostgreSQL 19 upgrade incident reset the registry, the MusicBrainz loader re-opened
 its lists at its next completion on 2026-12-01, and the Discogs lists stayed unregistered until
 the 2026-12-02 extraction, which had begun at 04:30Z, had finished.
@@ -265,8 +286,33 @@ would stand between it and the table.
 
 Completion state is in memory. On process restart, the producer may resume and skip
 files completed earlier. The delete guard is therefore part of the restart-safety
-contract. During shutdown, consumers are canceled before the potentially slow batch
-flush so RabbitMQ does not keep delivering messages that the process cannot settle.
+contract.
+
+### Stopping the loader
+
+On SIGTERM the loader cancels its consumers first, so RabbitMQ stops delivering messages it
+cannot settle, then makes one flush attempt per data type, then closes RabbitMQ and the
+PostgreSQL pool, then flushes telemetry. **One deadline, `SHUTDOWN_GRACE_S` (8 s by default),
+bounds all of it, counted from the moment the signal arrives.** Each step gets only what is left
+of it, and a step that does not finish is cancelled or abandoned and logged. The last 1.5 s are
+kept for the telemetry flush, whose three calls share it, and the flush gets the budget minus 2 s
+kept for the closes. A test with every step stuck pins the total at under `SHUTDOWN_GRACE_S` + 1 s.
+Before this bound a failing write was retried with backoff (1 + 2 + 4 + 8 + 16 = 31 s), longer
+than Docker's 10 s stop grace, so the container was SIGKILLed mid-flush.
+
+Work that does not finish in time is never acked. A write still running at the deadline is
+cancelled and its transaction rolls back, so a batch is written whole or not at all. Its messages
+stay unacked and RabbitMQ redelivers them when the connection closes, or when the process exits
+if the close was skipped. If the same batch was in fact committed just before the cancel landed,
+the redelivery is harmless: every write is `INSERT ... ON CONFLICT (data_id) DO UPDATE`, guarded
+by the record's hash and dump version, and the derived graph rows are `ON CONFLICT DO NOTHING`,
+so a second write of a record changes nothing.
+
+**Stop grace the loader needs:** `SHUTDOWN_GRACE_S` plus about 1 s for interpreter exit, so 9 s
+at the default. Docker's default `stop_grace_period` of 10 s is enough for the default, with
+about 1 s of margin. If you raise `SHUTDOWN_GRACE_S`, set `stop_grace_period` to at least
+`SHUTDOWN_GRACE_S` + 2 s. A higher value gives a slow but healthy flush longer to finish; a
+lower one leaves more messages to redeliver.
 
 ## Health and logs
 
@@ -345,6 +391,14 @@ belongs to the separate `deployment` repository.
   RabbitMQ log for the cause.
 - Terminal delivery is requeued: the pending batch did not commit; inspect PostgreSQL
   availability before retrying.
+- `terminal_retry` lists a type, and `/health` is `unhealthy`: that type's `extraction_complete`
+  failed at `stage` (`purge` or `refresh`) with `error_type`, `attempts` times in a row. Its
+  consumer is paused and resubscribes at `retry_at`. Read the PostgreSQL side of the logged
+  failure; the entry clears when the marker settles.
+- `Refusing an extraction_complete that cannot be parsed`: the producer published a marker the
+  purge cannot read. It is in the type's DLQ, and `derived_relation_refresh_last_refused.reason`
+  says which field. While it is there it vetoes that type's next purge, like any dead letter: fix
+  the producer, then clear it.
 - Durable terminal delivery is requeued: consumers are paused first, so the queued
   message cannot hot-loop. A nack does not spend `x-delivery-limit`, so nothing else would stop
   it. Inspect the schema probe,
@@ -380,7 +434,7 @@ Instruments recorded from the per-message handler and the batch processor:
 
 | Metric | Attributes |
 | --- | --- |
-| `groovemap.pipeline.messages` | `source=discogs`, `entity`, `outcome=processed\|skipped\|failed` |
+| `groovemap.pipeline.messages` | `source=discogs`, `entity`, `outcome=processed\|skipped\|media_backfilled\|superseded\|failed` |
 | `groovemap.pipeline.message.duration` | `source`, `entity` |
 | `groovemap.pipeline.batch.size` | `store=postgresql`, `entity` |
 | `groovemap.pipeline.batch.flush.duration` | `store=postgresql`, `entity`, `outcome=success\|failed` |
