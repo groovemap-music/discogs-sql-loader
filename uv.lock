@@ -442,7 +442,7 @@ dependencies = [
 
 [[package]]
 name = "groovemap-discogs-sql-loader"
-version = "0.7.1"
+version = "0.8.0"
 source = { editable = "." }
 dependencies = [
     { name = "aio-pika" },

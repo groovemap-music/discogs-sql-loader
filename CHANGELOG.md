@@ -3,6 +3,50 @@
 All notable changes to this repository will be recorded here by Commitizen from
 Conventional Commits.
 
+## v0.8.0 (2026-12-25)
+
+### Release notes
+
+A record with no `sha256`, or an empty or non-string one, is now dead-lettered with reason `missing_hash` on both the batch and the non-batch path. Before this, the empty value was stored, and the next hashless version matched it and was acked as unchanged, which froze the row. A record whose `id` is not a string is dead-lettered with reason `invalid_id`. Before this, it was held and requeued for about 25 hours, and every record of its type waited behind it. The batch sink also bisects a failed flush, so a record that fails on its own is dead-lettered only when a neighbour in the same flush wrote. Missing schema objects and privileges stay transient.
+
+The out-of-order guard is still off in this release. A record older than the stored row still replaces it, so a dead letter replayed after a newer dump has loaded still overwrites that row, and the replay is safe only before the next dump's records arrive. The guard turns on when `groovemap-database-schema` declares a `text` `dump_version` column on all four entity tables (`artists`, `labels`, `masters`, `releases`). The startup probe checks for it and logs `Out-of-order guard enabled` when it finds the column, or a warning naming the missing tables when it does not. This loader issues no DDL. The pinned `groovemap-database-schema` 0.13.0 does not declare the column, so the guard stays off until a schema release with it is pinned.
+
+`/health` reports `unhealthy` when a data type is stuck in a retry loop: `POSTGRES_HEALTH_RETRY_THRESHOLD` (default `3`) consecutive terminal-marker nacks or batch retries. The body's `retry_loops` names the type and both counts. A failed terminal marker no longer hot-loops. Its purge or veto failure cancels only that type's consumer, which resubscribes after `TERMINAL_RETRY_BASE_S` (5 s), doubling per consecutive failure up to `TERMINAL_RETRY_MAX_S` (300 s), and `/health` reports the type under `terminal_retry`. A marker whose purge inputs cannot be parsed is refused to the DLQ and recorded in `derived_relation_refresh_last_refused`.
+
+Startup validates every setting before the start-up delay (`STARTUP_DELAY`, default 5 s). A misconfigured container fails at once with the same message and exit code. The start-up line reports the real consumer count. When the schema gate leaves no consumer open, the loader logs one `Not consuming` line naming the missing tables, and `/health` returns 503 with `missing_tables` in the body.
+
+Shutdown is bounded by the new `SHUTDOWN_GRACE_S` (default `8`, valid range 2 to 600). A write still running at the deadline is cancelled and rolled back, and its deliveries stay unacked for RabbitMQ to redeliver. Docker's default `stop_grace_period` of 10 s is enough at the default `SHUTDOWN_GRACE_S`, with about 1 s of margin. If you raise `SHUTDOWN_GRACE_S`, set `stop_grace_period` to at least `SHUTDOWN_GRACE_S` + 2 s.
+
+Payload logging changed. A rejected message logs its Python type, sorted top-level keys (at most 20, plus a count), size in bytes and `sha256`, not its body. A parse failure logs only the error class and size. The PostgreSQL retry warning adds `error_type`, `sqlstate` and the first `record_ids`.
+
+Packaging changed: `groovemap-runtime` is pinned to `a813144` (from `c440b6f`), and the JSON parser is `meteorjson` 3.13.0, which replaces `orjson`. The `meteorjson` version is admitted through a dated `exclude-newer-package` entry in `pyproject.toml`. The runtime pin adds buckets below 1 ms (0.1, 0.25 and 0.5 ms) to `groovemap.runtime.event_loop.lag`. The metric name, unit and 5 s upper bound are unchanged, so a query whose range spans the upgrade mixes the old and new buckets, and a query that hard-codes an old `le` value must be updated. No configuration change is needed, and no schema change is needed: `groovemap-database-schema` stays at 0.13.0 (`a225c3d`), so no schema has to be deployed before this loader.
+
+### Fix
+
+- **test**: drive partial-registration cleanup retry test by observed retries, not wall clock
+- **tableinator**: log a payload's shape, not its body
+- **startup**: validate configuration before the start-up delay
+- **shutdown**: bound the SIGTERM teardown below Docker's stop grace
+- **startup**: log consuming only when consumers started, and name the missing tables
+- **just**: give every recipe a one-line description and check it
+- **health**: report unhealthy when a type is stuck in a retry loop
+- **batch**: name the cause in the PostgreSQL retry warning
+- **tableinator**: dead-letter a hashless record on the non-batch path too
+- **batch**: dead-letter a record without a sha256 instead of freezing its row
+- **batch**: dead-letter a record with a wrong-typed id instead of holding its entity
+- **completion**: stop a failed terminal marker from hot-looping
+- **packaging**: pin patched runtime and install exact locked wheels
+- **security**: install patched JSON codec from locked hashes
+- **persistence**: refuse a record older than the stored row
+- **refresh**: close extraction latches a newer refresh supersedes
+
+### Refactor
+
+- **tableinator**: split batch hand-off, record preparation and the single-row write out of the handler
+- **tableinator**: move file_complete handling and record validation into functions
+- **tableinator**: split extraction_complete into purge, refresh and settle steps
+- **tableinator**: move the extraction_complete branch into its own function
+
 ## v0.7.1 (2026-12-06)
 
 ### Release notes
