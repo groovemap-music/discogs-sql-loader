@@ -19,7 +19,15 @@ import tableinator.tableinator as service
 from tableinator.batch_processor import BatchConfig, PendingMessage, PostgreSQLBatchProcessor, PostgreSQLBatchSink
 from tableinator.batch_writer import BatchWriteResult, PostgreSQLBatchWriter, _newest
 from tableinator.record_persistence import PostgreSQLRecordPersistence
-from tableinator.record_version import SUPERSEDED, accepts, is_superseded, probe_dump_version_columns, take_dump_version
+from tableinator.record_version import (
+    SUPERSEDED,
+    UNVERSIONED,
+    accepts,
+    has_invalid_dump_version,
+    is_superseded,
+    probe_dump_version_columns,
+    take_dump_version,
+)
 
 
 OLD = "20261101"
@@ -61,6 +69,16 @@ class TestTakeDumpVersion:
         data = {"id": "1"}
         assert take_dump_version(data) is None
         assert data == {"id": "1"}
+
+
+class TestInvalidDumpVersion:
+    @pytest.mark.parametrize("value", ["bench", "2026-12-01", "20261301", "20260230", "202612010", "", None, 20261201, ["20261201"]])
+    def test_a_present_version_that_cannot_order_a_record_is_invalid(self, value: Any) -> None:
+        assert has_invalid_dump_version({"id": "1", "dump_version": value})
+
+    @pytest.mark.parametrize("data", [{"id": "1"}, {"id": "1", "dump_version": "20261201"}])
+    def test_an_absent_or_real_version_is_not(self, data: dict[str, Any]) -> None:
+        assert not has_invalid_dump_version(data)
 
 
 class TestOrdering:
@@ -150,6 +168,31 @@ class TestGuardedBatch:
         assert _appended(calls) == []
         assert graph.await_args.args[2] == []
         assert aliases.await_args.args[1] == {}
+
+    @pytest.mark.asyncio
+    async def test_a_record_without_a_version_for_a_versioned_row_is_reported_on_its_own(
+        self, mock_async_pool: Any, mock_postgres_connection: Any
+    ) -> None:
+        existing = [("2001", "bbb", False, NEW)]
+        result, calls, _graph, _aliases = await _write(
+            mock_async_pool, mock_postgres_connection, "artists", existing, [Record("2001", "aaa", None)], guard=True
+        )
+        assert result.superseded_ids == {"2001"}
+        assert result.unversioned_ids == {"2001"}
+        assert not _upserts(calls)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("order", [(OLD, None), (None, OLD)])
+    async def test_a_versioned_sibling_of_an_unversioned_record_is_not_reported_unversioned(
+        self, mock_async_pool: Any, mock_postgres_connection: Any, order: tuple[str | None, ...]
+    ) -> None:
+        """The versioned delivery wins the batch, and its refusal is a late replay, not a missing version."""
+        existing = [("2001", "bbb", False, NEW)]
+        result, _calls_made, _graph, _aliases = await _write(
+            mock_async_pool, mock_postgres_connection, "artists", existing, [Record("2001", "aaa", v) for v in order], guard=True
+        )
+        assert result.superseded_ids == {"2001"}
+        assert result.unversioned_ids == frozenset()
 
     @pytest.mark.asyncio
     async def test_the_rest_of_the_batch_is_written_with_its_versions(self, mock_async_pool: Any, mock_postgres_connection: Any) -> None:
@@ -262,6 +305,23 @@ class TestGuardedRecord:
         aliases.assert_not_awaited()
 
     @pytest.mark.asyncio
+    async def test_a_refused_record_without_a_version_is_unversioned_not_superseded(
+        self, mock_async_pool: Any, mock_postgres_connection: Any
+    ) -> None:
+        cursor = mock_postgres_connection.cursor.return_value
+        cursor.fetchone.return_value = (True, True)
+        persistence = PostgreSQLRecordPersistence(
+            mock_async_pool(mock_postgres_connection), MagicMock(), 0.9, lambda _data: {}, service.SeenMode.SHADOW, version_guard=True
+        )
+        with (
+            patch("tableinator.record_persistence.resolve_aliases", new=AsyncMock(side_effect=lambda _conn, refs: dict.fromkeys(refs, "native"))),
+            patch("tableinator.record_persistence.attach_alias_targets", new=AsyncMock()),
+            patch("tableinator.record_persistence.write_document_graph", new=AsyncMock()),
+        ):
+            outcome = await persistence.persist_record("artists", "2001", {"id": "2001", "sha256": "aaa"})
+        assert outcome == UNVERSIONED
+
+    @pytest.mark.asyncio
     async def test_a_release_reads_its_flags_in_order(self, mock_async_pool: Any, mock_postgres_connection: Any) -> None:
         outcome, calls, _graph, _aliases = await self._persist(mock_async_pool, mock_postgres_connection, "releases", (False, True, True), guard=True)
         assert outcome == SUPERSEDED
@@ -349,6 +409,30 @@ class TestEnvelope:
         assert await processor.add_message("artists", {"id": "1", "sha256": "h", "dump_version": OLD}, AsyncMock(), AsyncMock())
         assert seen[0].dump_version == OLD
         assert "dump_version" not in seen[0].data
+
+    def test_an_unversioned_delivery_has_its_own_outcome(self) -> None:
+        message = PendingMessage("artists", "1", {}, "h", AsyncMock(), AsyncMock(), dump_version=None)
+        result = BatchWriteResult(set(), set(), set(), frozenset({"1"}), frozenset({"1"}))
+        assert PostgreSQLBatchSink._outcome(message, result) == UNVERSIONED
+
+    @pytest.mark.asyncio
+    async def test_a_malformed_version_is_dead_lettered_before_it_is_submitted(self) -> None:
+        processor = PostgreSQLBatchProcessor(MagicMock(), BatchConfig(batch_size=1), version_guard=True)
+        processor._process_batch = AsyncMock()  # type: ignore[method-assign]
+        ack, nack = AsyncMock(), AsyncMock()
+        assert not await processor.add_message("artists", {"id": "1", "sha256": "h", "dump_version": 20261201}, ack, nack)
+        nack.assert_awaited_once()
+        ack.assert_not_awaited()
+        processor._process_batch.assert_not_awaited()
+        assert processor.had_dlq_nacks("artists")
+
+    def test_an_unversioned_ack_vetoes_the_purge_until_reset(self) -> None:
+        processor = PostgreSQLBatchProcessor(MagicMock(), BatchConfig(batch_size=1), version_guard=True)
+        assert not processor.had_unversioned("artists")
+        processor._observer._had_unversioned["artists"] = True
+        assert processor.had_unversioned("artists")
+        processor.reset_unversioned("artists")
+        assert not processor.had_unversioned("artists")
 
     def test_a_superseded_delivery_has_its_own_outcome(self) -> None:
         message = PendingMessage("artists", "1", {}, "h", AsyncMock(), AsyncMock(), dump_version=OLD)

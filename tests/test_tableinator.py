@@ -406,6 +406,12 @@ class TestOnDataMessage:
             def had_dlq_nacks(self, _data_type: str) -> bool:
                 return False
 
+            def had_unversioned(self, _data_type: str) -> bool:
+                return False
+
+            def reset_unversioned(self, _data_type: str) -> None:
+                return None
+
         class Persistence:
             async def purge_stale_rows(self, *_args: Any) -> None:
                 nonlocal purge_calls
@@ -1593,6 +1599,7 @@ class TestOnDataMessageExtended:
         mock_message = AsyncMock(spec=AbstractIncomingMessage)
         mock_batch = AsyncMock()
         mock_batch.had_dlq_nacks = MagicMock(return_value=False)
+        mock_batch.had_unversioned = MagicMock(return_value=False)
         completion_data = {
             "type": "extraction_complete",
             "version": "20260101",

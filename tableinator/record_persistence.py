@@ -7,7 +7,7 @@ from psycopg.types.json import Jsonb
 
 from tableinator.graph_writer import purge_document_graph, write_document_graph
 from tableinator.identity import alias_ref, alias_targets, attach_alias_targets
-from tableinator.record_version import DUMP_VERSION_COLUMN, SUPERSEDED, accepts
+from tableinator.record_version import DUMP_VERSION_COLUMN, SUPERSEDED, UNVERSIONED, accepts
 from tableinator.seen_list import (
     DEFAULT_MIN_FRACTION,
     STALE_TABLE,
@@ -424,6 +424,15 @@ class PostgreSQLRecordPersistence:
                         # The ordering guard refused it: a newer dump wrote this row. Nothing
                         # else is written either — not its aliases, graph rows or seen entry,
                         # which would bring back what the newer dump dropped.
+                        if dump_version is None:
+                            # Not a late replay: it may be the current dump's record, from a
+                            # producer that stopped stamping versions. Its row was not refreshed.
+                            self.logger.warning(
+                                "⚠️ Refused a record with no dump_version for a row that has one: its row was not refreshed",
+                                data_type=data_type,
+                                data_id=data_id,
+                            )
+                            return UNVERSIONED
                         self.logger.info(
                             "⏭️ Skipped a record older than the stored row",
                             data_type=data_type,

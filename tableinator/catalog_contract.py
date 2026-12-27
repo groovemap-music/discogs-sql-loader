@@ -5,6 +5,8 @@ from os import getenv
 CONTRACT_NAME = "groovemap.catalog-events"
 CONTRACT_VERSION = 1
 SOURCE = "discogs"
+SKIPPED_LINES_FIELD = "skipped_lines"
+SKIPPED_LINE_COUNTS_FIELD = "skipped_line_counts"
 AMQP_EXCHANGE_TYPE = "fanout"
 ENTITY_TYPES = ["artists", "labels", "masters", "releases"]
 CONSUMERS = ["graphinator", "tableinator"]

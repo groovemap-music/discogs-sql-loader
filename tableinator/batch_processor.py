@@ -28,7 +28,7 @@ from psycopg import ProgrammingError
 from tableinator import telemetry
 from tableinator.batch_writer import BatchWriteResult, PostgreSQLBatchWriter
 from tableinator.media import media_for_release
-from tableinator.record_version import SUPERSEDED, take_dump_version
+from tableinator.record_version import INVALID_DUMP_VERSION, SUPERSEDED, UNVERSIONED, has_invalid_dump_version, take_dump_version
 from tableinator.seen_list import SeenMode
 
 
@@ -202,6 +202,8 @@ class PostgreSQLBatchObserver:
         self.consecutive_retries = dict.fromkeys(DATA_TYPES, 0)
         self._states: dict[str, _FlushState] = {}
         self._had_dlq_nacks = dict.fromkeys(DATA_TYPES, False)
+        # A record with no `dump_version` was refused for a row that has one this run (a purge veto).
+        self._had_unversioned = dict.fromkeys(DATA_TYPES, False)
         self.processed_counts = dict.fromkeys(DATA_TYPES, 0)
         # Deliveries returned to the broker for redelivery (held too long, or lost with their channel).
         self.requeued_counts = dict.fromkeys(DATA_TYPES, 0)
@@ -302,6 +304,8 @@ class PostgreSQLBatchObserver:
         if result.settlement is Settlement.ACK:
             outcome = result.outcome
             self.processed_counts[entity] += 1
+            if outcome == UNVERSIONED:
+                self._had_unversioned[entity] = True
             if outcome == "media_backfilled":
                 self.media_backfilled_counts[entity] += 1
         else:
@@ -366,6 +370,12 @@ class PostgreSQLBatchObserver:
 
     def reset_dlq_nacks(self, data_type: str) -> None:
         self._had_dlq_nacks[data_type] = False
+
+    def had_unversioned(self, data_type: str) -> bool:
+        return self._had_unversioned.get(data_type, False)
+
+    def reset_unversioned(self, data_type: str) -> None:
+        self._had_unversioned[data_type] = False
 
 
 # ProgrammingError SQLSTATEs that name the schema, the database or the role, never one record: a
@@ -481,6 +491,8 @@ class PostgreSQLBatchSink:
         # remain an independently reported result set, but because they are a subset
         # of hash-unchanged rows their delivery outcome is still ``skipped``. A record older
         # than the stored row wrote nothing, which is its own outcome.
+        if message.data_id in result.unversioned_ids:
+            return UNVERSIONED
         if message.data_id in result.superseded_ids:
             return SUPERSEDED
         if message.data_id in result.media_backfilled_ids:
@@ -587,6 +599,14 @@ class PostgreSQLBatchProcessor:
             # hashless version, so a changed record would be acked as unchanged and its row frozen.
             logger.error("❌ Message missing 'sha256' field", data_type=data_type, id=data_id)
             return await reject("missing_hash")
+        if has_invalid_dump_version(data):
+            logger.error(
+                "❌ Message 'dump_version' is not a YYYYMMDD date",
+                data_type=data_type,
+                id=data_id,
+                dump_version_type=type(data["dump_version"]).__name__,
+            )
+            return await reject(INVALID_DUMP_VERSION)
         # An envelope field, never stored in `data` (tableinator.record_version).
         dump_version = take_dump_version(data)
         try:
@@ -748,3 +768,9 @@ class PostgreSQLBatchProcessor:
 
     def reset_dlq_nacks(self, data_type: str) -> None:
         self._observer.reset_dlq_nacks(data_type)
+
+    def had_unversioned(self, data_type: str) -> bool:
+        return self._observer.had_unversioned(data_type)
+
+    def reset_unversioned(self, data_type: str) -> None:
+        self._observer.reset_unversioned(data_type)

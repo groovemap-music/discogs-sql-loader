@@ -17,7 +17,7 @@ from common import WriteAdmission
 
 from tableinator.batch_writer import PostgreSQLBatchWriter
 from tableinator.record_persistence import PostgreSQLRecordPersistence
-from tableinator.record_version import ENTITY_TABLES, SUPERSEDED, probe_dump_version_columns
+from tableinator.record_version import ENTITY_TABLES, SUPERSEDED, UNVERSIONED, probe_dump_version_columns
 
 
 if TYPE_CHECKING:
@@ -119,8 +119,8 @@ async def test_single_record_path_a_late_older_event_leaves_the_newer_row(postgr
     assert await persistence.persist_record("artists", "2001", dict(OLD_DOC), dump_version=OLD) == SUPERSEDED
     assert await _row(postgres_connection) == written
 
-    # An unversioned record, published before the producer stamped versions, is older still.
-    assert await persistence.persist_record("artists", "2001", dict(OLD_DOC)) == SUPERSEDED
+    # An unversioned record is refused too, but it is not a late replay, so it has its own outcome.
+    assert await persistence.persist_record("artists", "2001", dict(OLD_DOC)) == UNVERSIONED
     assert await _row(postgres_connection) == written
 
 
