@@ -202,8 +202,6 @@ class PostgreSQLBatchObserver:
         self.consecutive_retries = dict.fromkeys(DATA_TYPES, 0)
         self._states: dict[str, _FlushState] = {}
         self._had_dlq_nacks = dict.fromkeys(DATA_TYPES, False)
-        # A record with no `dump_version` was refused for a row that has one this run (a purge veto).
-        self._had_unversioned = dict.fromkeys(DATA_TYPES, False)
         self.processed_counts = dict.fromkeys(DATA_TYPES, 0)
         # Deliveries returned to the broker for redelivery (held too long, or lost with their channel).
         self.requeued_counts = dict.fromkeys(DATA_TYPES, 0)
@@ -304,19 +302,20 @@ class PostgreSQLBatchObserver:
         if result.settlement is Settlement.ACK:
             outcome = result.outcome
             self.processed_counts[entity] += 1
-            if outcome == UNVERSIONED:
-                self._had_unversioned[entity] = True
             if outcome == "media_backfilled":
                 self.media_backfilled_counts[entity] += 1
         else:
-            outcome = "failed"
+            # A record dead-lettered because it has no usable `dump_version` keeps its own outcome: it is not a
+            # failure of the batch, and the write committed. Its dead letter is still a purge veto.
+            unversioned = result.settlement is Settlement.REJECT and result.outcome == UNVERSIONED
+            outcome = UNVERSIONED if unversioned else "failed"
             if result.settlement is Settlement.REJECT:
                 self._had_dlq_nacks[entity] = True
             elif result.settlement is Settlement.REQUEUE:
                 # Back to the broker, not to the dead-letter queue: the purge veto must not read it as a
                 # rejection, and the record is not lost.
                 self.requeued_counts[entity] += 1
-            if state is not None:
+            if state is not None and not unversioned:
                 state.rejected += 1
             if error is not None:
                 telemetry.mark_span_error(span, error)
@@ -371,12 +370,6 @@ class PostgreSQLBatchObserver:
     def reset_dlq_nacks(self, data_type: str) -> None:
         self._had_dlq_nacks[data_type] = False
 
-    def had_unversioned(self, data_type: str) -> bool:
-        return self._had_unversioned.get(data_type, False)
-
-    def reset_unversioned(self, data_type: str) -> None:
-        self._had_unversioned[data_type] = False
-
 
 # ProgrammingError SQLSTATEs that name the schema, the database or the role, never one record: a
 # missing table, column, type or schema, or a missing privilege, fails every record that reaches it.
@@ -425,7 +418,7 @@ class PostgreSQLBatchSink:
             self._observer.write_failed(key, error)
             raise
         self._observer.write_result(key, result)
-        return [BatchItemResult(Settlement.ACK, self._outcome(message, result)) for message in payloads]
+        return [self._item(message, result) for message in payloads]
 
     @staticmethod
     def _isolatable(error: BaseException) -> bool:
@@ -470,7 +463,7 @@ class PostgreSQLBatchSink:
                 results.extend(await self._bisect(key, half, half_error))
             else:
                 self._observer.write_result(key, outcome)
-                results.extend(BatchItemResult(Settlement.ACK, self._outcome(m, outcome)) for m in half)
+                results.extend(self._item(m, outcome) for m in half)
         return results
 
     def _reject(self, key: str, message: PendingMessage, error: Exception) -> BatchItemResult:
@@ -485,13 +478,26 @@ class PostgreSQLBatchSink:
         )
         return BatchItemResult(Settlement.REJECT, "poison")
 
+    @classmethod
+    def _item(cls, message: PendingMessage, result: BatchWriteResult) -> BatchItemResult:
+        """One delivery's settlement: a record refused for lacking a usable version is dead-lettered, the rest acked.
+
+        A record merely older than the stored row (`superseded`) is a normal late replay and is acked. One with
+        no `dump_version` may be the current dump's record whose row was not refreshed, and an ack would leave no
+        trace of that across a restart; the dead letter is the durable purge veto.
+        """
+        outcome = cls._outcome(message, result)
+        return BatchItemResult(Settlement.REJECT if outcome == UNVERSIONED else Settlement.ACK, outcome)
+
     @staticmethod
     def _outcome(message: PendingMessage, result: BatchWriteResult) -> str:
         # Preserve the established telemetry precedence. Native-identity backfills
         # remain an independently reported result set, but because they are a subset
         # of hash-unchanged rows their delivery outcome is still ``skipped``. A record older
         # than the stored row wrote nothing, which is its own outcome.
-        if message.data_id in result.unversioned_ids:
+        # Per delivery: an unversioned copy and a versioned one of the same id are refused for different
+        # reasons, and only the unversioned one is dead-lettered.
+        if message.dump_version is None and message.data_id in result.unversioned_ids:
             return UNVERSIONED
         if message.data_id in result.superseded_ids:
             return SUPERSEDED
@@ -768,9 +774,3 @@ class PostgreSQLBatchProcessor:
 
     def reset_dlq_nacks(self, data_type: str) -> None:
         self._observer.reset_dlq_nacks(data_type)
-
-    def had_unversioned(self, data_type: str) -> bool:
-        return self._observer.had_unversioned(data_type)
-
-    def reset_unversioned(self, data_type: str) -> None:
-        self._observer.reset_unversioned(data_type)

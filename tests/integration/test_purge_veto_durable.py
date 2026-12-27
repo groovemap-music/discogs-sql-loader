@@ -11,7 +11,7 @@ import asyncio
 import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import aio_pika
 import psycopg
@@ -74,10 +74,10 @@ class Stack:
     async def stop_consuming(self) -> None:
         await self.queue.cancel(self.consuming.pop())
 
-    async def load_rows(self) -> None:
+    async def load_rows(self, dump_version: str | None = None) -> None:
         """Write one row to go stale and four current ones, through the real batch path."""
         for record_id in (STALE_ID, *FRESH_IDS):
-            await self.publish(dumps({"id": record_id, "name": f"Artist {record_id}", "sha256": record_id * 64}))
+            await self.publish(self.record(record_id, dump_version))
         assert service.batch_processor is not None
         async with asyncio.timeout(20):
             while await self.rows() != 1 + len(FRESH_IDS):
@@ -85,6 +85,23 @@ class Stack:
                 await asyncio.sleep(0.05)
         async with await psycopg.AsyncConnection.connect(self.dsn, autocommit=True) as connection:
             await connection.execute("UPDATE artists SET updated_at = %s WHERE data_id = %s", (STALE_AT, STALE_ID))
+
+    @staticmethod
+    def record(record_id: str, dump_version: str | None, sha: str | None = None) -> bytes:
+        body: dict[str, Any] = {"id": record_id, "name": f"Artist {record_id}", "sha256": (sha or record_id) * 64}
+        if dump_version is not None:
+            body["dump_version"] = dump_version
+        return dumps(body)
+
+    async def settle_batch(self, count: int, dead: int = 0) -> None:
+        """Wait for `count` published records to settle: all but `dead` acknowledged, `dead` in the DLQ."""
+        assert service.batch_processor is not None
+        observer = service.batch_processor._observer
+        target = count - dead  # a fresh processor per batch, so the count starts at zero
+        async with asyncio.timeout(20):
+            while observer.processed_counts[DATA_TYPE] < target:
+                await asyncio.sleep(0.02)
+        await self.dead_lettered(dead)
 
     async def rows(self) -> int:
         async with await psycopg.AsyncConnection.connect(self.dsn) as connection:
@@ -121,9 +138,13 @@ class Stack:
                 await asyncio.sleep(0.05)
 
 
-def fresh_processor(stack_pool: AsyncPostgreSQLPool, admission: WriteAdmission) -> PostgreSQLBatchProcessor:
-    """What a restart leaves: a processor that has never heard of any dead letter."""
-    return PostgreSQLBatchProcessor(stack_pool, BatchConfig(batch_size=10, flush_interval=0.05), admission)
+def fresh_processor(stack_pool: AsyncPostgreSQLPool, admission: WriteAdmission, *, guard: bool = False, batch: int = 10) -> PostgreSQLBatchProcessor:
+    """What a restart leaves: a processor that has never heard of any dead letter.
+
+    `batch` is also the smallest batch, so a processor flushes exactly when that many records have arrived.
+    """
+    config = BatchConfig(batch_size=batch, min_batch_size=min(batch, 10), flush_interval=0.05)
+    return PostgreSQLBatchProcessor(stack_pool, config, admission, version_guard=guard)
 
 
 @pytest_asyncio.fixture
@@ -307,3 +328,148 @@ async def test_a_non_batch_rejection_vetoes(stack: Stack) -> None:
 
     assert await stack.rows() == 1 + len(FRESH_IDS)
     assert await stack.vetoed("20260201") == [DATA_TYPE]
+
+
+# ── gm-discogs-sql-loader-tzlf: the veto for a refused record with no dump_version ────────────────
+# The refused delivery is dead-lettered, so the broker holds the veto. These run with the ordering guard
+# on, against the promoted schema's own `dump_version` column, on real RabbitMQ and PostgreSQL.
+
+STORED = "20261201"
+OLDER = "20261101"
+SIGNALLED = "20261215"
+
+
+@pytest_asyncio.fixture
+async def guarded(stack: Stack) -> AsyncIterator[Stack]:
+    """The ordering guard on, with rows stored at STORED. Each test brings its own batch processor."""
+    with patch.object(service, "version_guard", True):
+        with batching(1 + len(FRESH_IDS)):
+            await stack.load_rows(STORED)
+            await stack.settle_batch(1 + len(FRESH_IDS))
+        async with await psycopg.AsyncConnection.connect(stack.dsn, autocommit=True) as connection:
+            await connection.execute("UPDATE artists SET updated_at = %s WHERE data_id = %s", (STALE_AT, STALE_ID))
+        yield stack
+
+
+def batching(size: int) -> Any:
+    """A processor, guard on, that writes one batch of exactly `size` records."""
+    admission, pool = service.write_admission, service.connection_pool
+    assert admission is not None
+    assert pool is not None
+    return patch.object(service, "batch_processor", fresh_processor(pool, admission, guard=True, batch=size))
+
+
+def restart() -> Any:
+    """What a restart leaves: no process memory of the refusal, the guard still on."""
+    admission, pool = service.write_admission, service.connection_pool
+    assert admission is not None
+    assert pool is not None
+    return patch.object(service, "batch_processor", fresh_processor(pool, admission, guard=True))
+
+
+async def test_an_unversioned_refusal_in_batch_mode_vetoes_across_a_restart(guarded: Stack) -> None:
+    with batching(1):
+        await guarded.publish(Stack.record("2", None, "a"))
+        await guarded.settle_batch(1, dead=1)
+        assert service.batch_processor is not None
+        assert service.batch_processor.had_dlq_nacks(DATA_TYPE)
+    assert await guarded.rows() == 1 + len(FRESH_IDS)
+
+    with restart():
+        assert service.batch_processor is not None
+        assert not service.batch_processor.had_dlq_nacks(DATA_TYPE)
+        await guarded.signal(SIGNALLED)
+
+    assert await guarded.rows() == 1 + len(FRESH_IDS)
+    assert await guarded.vetoed(SIGNALLED) == [DATA_TYPE]
+
+
+async def test_an_unversioned_refusal_in_single_mode_vetoes_across_a_restart(guarded: Stack) -> None:
+    with patch.object(service, "BATCH_MODE", False), patch.object(service, "batch_processor", None):
+        await guarded.publish(Stack.record("2", None, "a"))
+        await guarded.dead_lettered(1)
+        await guarded.signal(SIGNALLED)
+
+    assert await guarded.rows() == 1 + len(FRESH_IDS)
+    assert await guarded.vetoed(SIGNALLED) == [DATA_TYPE]
+
+
+async def test_a_mixed_batch_dead_letters_only_the_unversioned_copy_and_vetoes(guarded: Stack) -> None:
+    """The stored row is newer than both copies. The versioned one is a late replay and is acknowledged."""
+    with batching(2):
+        await guarded.publish(Stack.record("2", OLDER, "b"))
+        await guarded.publish(Stack.record("2", None, "a"))
+        await guarded.settle_batch(2, dead=1)
+    message = await guarded.dlq.get(fail=True, timeout=5)
+    assert message is not None
+    assert b"dump_version" not in message.body
+    await message.nack(requeue=True)
+    await guarded.dead_lettered(1)
+
+    with restart():
+        await guarded.signal(SIGNALLED)
+
+    assert await guarded.rows() == 1 + len(FRESH_IDS)
+    assert await guarded.vetoed(SIGNALLED) == [DATA_TYPE]
+
+
+async def test_a_mixed_batch_whose_versioned_copy_is_written_refreshes_the_row_and_vetoes_nothing(guarded: Stack) -> None:
+    with batching(2):
+        await guarded.publish(Stack.record("2", "20270101", "b"))
+        await guarded.publish(Stack.record("2", None, "a"))
+        await guarded.settle_batch(2)
+
+    await guarded.signal(SIGNALLED)
+
+    assert await guarded.rows() == len(FRESH_IDS)
+    assert await guarded.vetoed(SIGNALLED) == []
+
+
+async def test_a_late_versioned_replay_is_acknowledged_and_does_not_block_the_purge(guarded: Stack) -> None:
+    with batching(1):
+        await guarded.publish(Stack.record("2", OLDER, "b"))
+        await guarded.settle_batch(1)
+
+    await guarded.signal(SIGNALLED)
+
+    assert await guarded.rows() == len(FRESH_IDS)
+    assert await guarded.vetoed(SIGNALLED) == []
+
+
+async def test_a_whole_unversioned_dump_overflowing_the_capped_dlq_still_vetoes(guarded: Stack) -> None:
+    """The production DLQ is capped with drop-head. A dump of unversioned records pushes the oldest dead
+    letters out, but the queue is never empty, so the veto holds. What it pushes out is the cost: see
+    docs/operations.md, Unversioned dead letters."""
+    cap = 2
+    await guarded.dlq.delete(if_unused=False, if_empty=False)
+    dlx_name = service.catalog_dead_letter_exchange_name(service.AMQP_CONSUMER_NAME, DATA_TYPE)
+    guarded.dlq = await guarded.channel.declare_queue(
+        name=service.catalog_dead_letter_queue_name(service.AMQP_CONSUMER_NAME, DATA_TYPE),
+        durable=True,
+        arguments={"x-queue-type": "classic", "x-max-length": cap, "x-overflow": "drop-head"},
+    )
+    await guarded.dlq.bind(await guarded.channel.get_exchange(dlx_name))
+
+    with batching(1 + len(FRESH_IDS)):
+        for record_id in (STALE_ID, *FRESH_IDS):
+            await guarded.publish(Stack.record(record_id, None, "a"))
+        # Every delivery is refused and dead-lettered; the broker keeps only the newest `cap`.
+        observer = service.batch_processor._observer  # type: ignore[union-attr]
+        async with asyncio.timeout(20):
+            while sum(observer.outstanding_accepted().values()) or not observer.had_dlq_nacks(DATA_TYPE):
+                await asyncio.sleep(0.02)
+        await guarded.dead_lettered(cap)
+
+    with restart():
+        await guarded.signal(SIGNALLED)
+
+    assert await guarded.rows() == 1 + len(FRESH_IDS)
+    assert await guarded.vetoed(SIGNALLED) == [DATA_TYPE]
+
+
+async def test_an_unreadable_dlq_depth_never_purges(guarded: Stack) -> None:
+    with patch.object(service, "dead_letters_waiting", AsyncMock(return_value=None)):
+        await guarded.signal(SIGNALLED)
+
+    assert await guarded.rows() == 1 + len(FRESH_IDS)
+    assert await guarded.vetoed(SIGNALLED) == [DATA_TYPE]

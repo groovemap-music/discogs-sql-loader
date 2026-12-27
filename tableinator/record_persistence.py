@@ -428,7 +428,7 @@ class PostgreSQLRecordPersistence:
                             # Not a late replay: it may be the current dump's record, from a
                             # producer that stopped stamping versions. Its row was not refreshed.
                             self.logger.warning(
-                                "⚠️ Refused a record with no dump_version for a row that has one: its row was not refreshed",
+                                "⚠️ Refused a record with no dump_version for a row that has one: its row was not refreshed, so it is dead-lettered to keep the purge vetoed. A replay is refused again; once a versioned dump has loaded this type, discard these dead letters (docs/operations.md, Unversioned dead letters)",
                                 data_type=data_type,
                                 data_id=data_id,
                             )

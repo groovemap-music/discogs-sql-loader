@@ -115,8 +115,9 @@ class BatchWriteResult(NamedTuple):
     identity_backfilled_ids: set[str]
     # Older than the stored row, so nothing was written for them (`tableinator.record_version`).
     superseded_ids: frozenset[str] = frozenset()
-    # The subset of `superseded_ids` that carried no `dump_version` at all: refused like the others, but
-    # not a late replay, so it is reported on its own and vetoes the type's purge.
+    # The subset of `superseded_ids` for which a delivery with no `dump_version` at all was refused: not a
+    # late replay, so it is dead-lettered (the dead letter vetoes the type's purge). Only that delivery:
+    # a versioned sibling of the same id is superseded and acknowledged.
     unversioned_ids: frozenset[str] = frozenset()
 
 
@@ -303,10 +304,13 @@ class PostgreSQLBatchWriter:
                         version_backfilled=len(version_backfills),
                     )
 
-                unversioned_ids = {msg.data_id for msg in latest if msg.dump_version is None and msg.data_id in superseded_ids}
+                # Every delivery reports its own outcome, so look at all of them, not only the newest per id: an
+                # unversioned copy beside an older versioned one is refused with the row when the stored row is
+                # newer than both. When a sibling was written the row was refreshed and nothing is refused.
+                unversioned_ids = {msg.data_id for msg in messages if msg.dump_version is None and msg.data_id in superseded_ids}
                 if unversioned_ids:
                     self.logger.warning(
-                        "⚠️ Refused records with no dump_version for rows that have one: their rows were not refreshed",
+                        "⚠️ Refused records with no dump_version for rows that have one: their rows were not refreshed, so they are dead-lettered to keep the purge vetoed. A replay is refused again; once a versioned dump has loaded this type, discard these dead letters (docs/operations.md, Unversioned dead letters)",
                         data_type=data_type,
                         unversioned=len(unversioned_ids),
                         sample=sorted(unversioned_ids)[:5],

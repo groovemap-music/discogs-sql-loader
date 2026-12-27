@@ -28,12 +28,14 @@ row the newer dump dropped.
   any write: it cannot be ordered, and guessing would either pin a row or lose a record.
 - A record with no `dump_version` at all never replaces a row that has one: it was published
   before the producer stamped versions, so it cannot be told from a late replay. It is not a late
-  replay though, so it gets its own outcome (`unversioned`, not `superseded`) and a warning, and it
-  vetoes the type's purge for the extraction, because its row was not refreshed. A row with no
+  replay though, so it gets its own outcome (`unversioned`, not `superseded`) and a warning, and it is
+  dead-lettered, not acknowledged: the dead letter is what vetoes the type's purge, durably, because its
+  row was not refreshed. Only this case is dead-lettered; a record merely older than the stored row is a
+  normal late replay and is acknowledged. A row with no
   version takes any record, as every row did before.
 
-`groovemap-database-schema` (v0.19.0 and later) owns the column; this loader issues no DDL. Until the
-startup probe finds a `text` `dump_version` on all four entity tables, the guard is off, the
+`groovemap-database-schema` owns the column (declared on the Discogs tables since v0.18.0; this
+repository pins v0.19.0); this loader issues no DDL. Until the startup probe finds a `text` `dump_version` on all four entity tables, the guard is off, the
 statements name no such column, and a record older than the stored row still replaces it.
 """
 
@@ -58,7 +60,9 @@ UNVERSIONED: Final = "unversioned"
 # The terminal error type of a record whose `dump_version` is present but cannot order it.
 INVALID_DUMP_VERSION: Final = "invalid_dump_version"
 
-_SHAPE = re.compile(r"\d{8}")
+# ASCII digits only: `\d` matches every Unicode decimal digit and `int()` accepts them, so a full-width
+# year (U+FF12 U+FF10 ...) would pass as a date and, compared as bytes, sort after every real dump.
+_SHAPE = re.compile(r"[0-9]{8}")
 
 
 def _orders(value: object) -> bool:
@@ -139,7 +143,7 @@ async def probe_dump_version_columns(connection_pool: Any, logger: Any) -> bool:
         logger.warning(
             "⚠️ Out-of-order guard disabled — dump_version is not declared on every entity table, so a record "
             "older than the stored row still replaces it: purge rather than replay a dead letter once a newer "
-            "dump has loaded. Apply database-schema v0.19.0 or later, which has the column; this service never creates it.",
+            "dump has loaded. Apply database-schema v0.18.0 or later, which has the column; this service never creates it.",
             missing=missing,
         )
         return False

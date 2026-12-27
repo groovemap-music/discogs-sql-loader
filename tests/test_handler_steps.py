@@ -67,6 +67,8 @@ def _isolate(monkeypatch: pytest.MonkeyPatch) -> None:
         ({"id": "7", "sha256": "abc", "dump_version": "2026-12-01"}, "invalid_dump_version"),
         ({"id": "7", "sha256": "abc", "dump_version": None}, "invalid_dump_version"),
         ({"id": "7", "sha256": "abc", "dump_version": "bench"}, "invalid_dump_version"),
+        ({"id": "7", "sha256": "abc", "dump_version": "\uff12\uff10\uff12\uff16\uff11\uff12\uff10\uff11"}, "invalid_dump_version"),
+        ({"id": "7", "sha256": "abc", "dump_version": "\u0662\u0660\u0662\u0666\u0661\u0662\u0660\u0661"}, "invalid_dump_version"),
     ],
 )
 async def test_validate_record_dead_letters_an_unusable_record(data: dict[str, Any], error_type: str, terminal: MagicMock) -> None:
