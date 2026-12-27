@@ -1,5 +1,5 @@
 {
-  "contract_sha256": "5ffedaa6442ec26b9f5f4373cec3b712e260004b1c0840628d8ab6e93be08f9f",
-  "producer_commit": "a225c3db6556adf3141ce115b5afb96068d2c44e",
+  "contract_sha256": "7c4e0065b04be1f03958020b261bd2c42a16fbffebc94dd419f17993ace6b8cb",
+  "producer_commit": "149f5d42e3bc554655f68c2ffc81f22742331d71",
   "producer_repository": "https://github.com/groovemap-music/database-schema"
 }

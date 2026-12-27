@@ -1,7 +1,7 @@
 {
-  "binding_sha256": "cfcd98aa02612889cb3e9c8eab5eb495b58ed7091dd10bca02fac0629c038e7f",
-  "contract_sha256": "7d5a70024272a61c520512444cd06c4a0e548a3f6bbe988a298843347fdc502a",
-  "migration_transform": "Additive within v1: the release fixture payload now carries the canonical identifiers and companies blocks beside the media block it already had, so the binding is byte-identical and no consumer field was removed or renamed; the loader reads the identifiers block to mint barcode, catalogue-number, and matrix aliases.",
-  "producer_commit": "4fec8dd08370dea0e1b54dbf53e920793a22cb3c",
+  "binding_sha256": "93c74e327255a70528afbb679066b63d01e2911fd30ddf9e5579caea6c9d45f0",
+  "contract_sha256": "29b0607dac0f5bca2ebc8c8dcdde9a33833524173d17aeb8e665f3029dabf04c",
+  "migration_transform": "Additive within v1 (discogs-ingestion v0.6.1): the event schema declares an optional `dump_version` string on data events, and the generated binding adds the skipped_lines and skipped_line_counts field names. No consumer field was removed or renamed; the loader orders writes by `dump_version`.",
+  "producer_commit": "a12ac2d0b27d33a64e44546554e92d902ce63250",
   "producer_repository": "https://github.com/groovemap-music/discogs-ingestion"
 }

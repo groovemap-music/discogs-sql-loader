@@ -63,6 +63,10 @@ def _isolate(monkeypatch: pytest.MonkeyPatch) -> None:
         ({"id": "7"}, "missing_hash"),
         ({"id": "7", "sha256": ""}, "missing_hash"),
         ({"id": "7", "sha256": 5}, "missing_hash"),
+        ({"id": "7", "sha256": "abc", "dump_version": 20261201}, "invalid_dump_version"),
+        ({"id": "7", "sha256": "abc", "dump_version": "2026-12-01"}, "invalid_dump_version"),
+        ({"id": "7", "sha256": "abc", "dump_version": None}, "invalid_dump_version"),
+        ({"id": "7", "sha256": "abc", "dump_version": "bench"}, "invalid_dump_version"),
     ],
 )
 async def test_validate_record_dead_letters_an_unusable_record(data: dict[str, Any], error_type: str, terminal: MagicMock) -> None:
@@ -80,6 +84,7 @@ async def test_validate_record_lets_a_good_record_through_unsettled(terminal: Ma
     message = _message()
 
     assert await service._validate_record(message, {"id": "7", "sha256": "abc"}, "labels", terminal) is True
+    assert await service._validate_record(message, {"id": "7", "sha256": "abc", "dump_version": "20261201"}, "labels", terminal) is True
 
     message.nack.assert_not_awaited()
     message.ack.assert_not_awaited()

@@ -29,7 +29,7 @@ Each name maps directly to one public PostgreSQL table:
 | `masters` | Discogs master ID | `hash`, `data_id`, `data`, `gm_item_id`, `updated_at` |
 | `releases` | Discogs release ID | `hash`, `data_id`, `data`, `media`, `gm_item_id`, `updated_at` |
 
-Once `database-schema` declares it, each table also carries `dump_version` (see
+Each table also carries `dump_version`, declared by `database-schema` since v0.19.0 (see
 [Record ordering](#record-ordering)).
 
 `data` preserves the complete normalized event payload as JSONB, except the envelope's
@@ -140,14 +140,28 @@ that last changed it, and:
   keeps the version of its last change, and every dump since then carried the same content. A
   versionless row (written before the column or the producer field existed) is given the
   record's version once, the way a NULL `media` or `gm_item_id` is backfilled.
-- Only a real `YYYYMMDD` date orders a record, compared as bytes (`COLLATE "C"`). A record
-  without one never replaces a versioned row: it predates the producer stamping versions. A
-  versionless row takes any record.
+- Only a real `YYYYMMDD` date orders a record, compared as bytes (`COLLATE "C"`). A versionless
+  row takes any record.
+- A `dump_version` that is present but is not a real `YYYYMMDD` string (a number, `2026-12-01`,
+  `null`, `bench`) is dead-lettered with reason `invalid_dump_version` on both paths, before
+  anything is written. It cannot be ordered, so neither storing it nor refusing it quietly would be
+  right, and the dead letter vetoes the type's purge like any other.
+- A record with no `dump_version` at all, for a row that has one, is refused too, because it
+  cannot be told from a late replay. It is not a late replay: it can be the current dump's record
+  from a producer that stopped stamping versions. So its outcome is `unversioned`, not
+  `superseded`, it is logged as a warning (`Refused records with no dump_version for rows that have
+  one`, or `Refused a record with no dump_version ...`), and it vetoes that type's purge for the
+  extraction, because the row it stands for was not refreshed. The veto reason is `records without a
+  dump_version were refused for rows that have one`. Find why the producer stopped stamping the
+  version; the next extraction purges normally once its records carry one.
 
-The column belongs to `database-schema`, and this service issues no DDL. At startup it reads
-the catalog for a `text` `dump_version` on all four tables. Until every table has one, it logs
-`Out-of-order guard disabled`, names no such column in any statement, and a record older than
-the stored row still replaces it. With the column it logs `Out-of-order guard enabled`.
+The column belongs to `database-schema`, and this service issues no DDL. This repository pins
+`groovemap-database-schema` v0.19.0 and the `discogs-ingestion` v0.6.1 catalog-events contract,
+which declare it, and its integration tests run against that schema with no column added by
+hand. At startup the loader reads the catalog for a `text` `dump_version` on all four tables.
+With the column it logs `Out-of-order guard enabled`. Against an older schema it logs `Out-of-order
+guard disabled`, names no such column in any statement, and a record older than the stored row
+still replaces it: apply the schema first.
 
 ## Identifier aliases
 

@@ -181,11 +181,12 @@ what holds the veto across a restart until the signal records it on the latch, s
 with a restart in between, loses the veto. Look at what is there first, then do one of these:
 
 - Replay the records once the cause is fixed, so their rows refresh. **Check the startup log first.**
-  While it says `Out-of-order guard disabled`, a replay is safe only before the next dump's records
-  for that entity arrive: a dead letter replayed after them writes last month's record over this
-  month's row and refreshes its `updated_at`, so the purge keeps it too. Purge such a DLQ instead.
-  With `Out-of-order guard enabled`, a record older than its stored row is acknowledged without
-  writing anything (outcome `superseded`), so a late replay is harmless. See
+  With `Out-of-order guard enabled` (the normal state, with `groovemap-database-schema` v0.19.0 or
+  later applied), a record older than its stored row is acknowledged without writing anything
+  (outcome `superseded`), so a late replay cannot overwrite a newer row. While it says
+  `Out-of-order guard disabled`, the schema has no `dump_version` column: apply it and restart
+  before replaying, because a replay after the next dump's records arrive would write last month's
+  record over this month's row and refresh its `updated_at`, so the purge keeps it too. See
   [Record ordering](database-schema.md#record-ordering). No GrooveMap tool does the replay. Use
   a shovel from the `.dlq` to the entity's live queue, or the RabbitMQ management UI's move-messages
   action on the `.dlq`. Both need the `rabbitmq_shovel` plugin, and the UI action also needs
@@ -195,6 +196,19 @@ with a restart in between, loses the veto. Look at what is there first, then do 
   still in the dump.
 
 The next extraction then purges normally.
+
+A purge is also vetoed, with no dead letter, when a record with no `dump_version` was refused for a
+row that has one (outcome `unversioned`, warning `Refused ... with no dump_version for rows that have
+one`). That record may be current, so its row was not refreshed and the purge would delete it. It
+means the producer stopped stamping versions (a rollback, or two producer builds running at once).
+Fix the producer and run the next extraction. A record whose `dump_version` is present but not a
+`YYYYMMDD` string is dead-lettered as `invalid_dump_version` instead.
+
+This veto is held in the loader's memory, because a refused record is acknowledged and leaves nothing
+else behind. A restart between such a record and the extraction's `extraction_complete` loses it, as
+it loses any delivery that was acknowledged before the restart. A dead letter does not have that gap:
+the broker holds it. If the loader restarts mid-extraction after a `Refused ... no dump_version`
+warning, treat that type's purge as unvetoed and check its rows before the next purge.
 
 **`Stale-row purge vetoed on consecutive extractions`.** The gauge
 `groovemap.pipeline.purge.consecutive_vetoes` counts the extractions in a row that vetoed an
