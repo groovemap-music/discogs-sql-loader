@@ -29,7 +29,7 @@ Each name maps directly to one public PostgreSQL table:
 | `masters` | Discogs master ID | `hash`, `data_id`, `data`, `gm_item_id`, `updated_at` |
 | `releases` | Discogs release ID | `hash`, `data_id`, `data`, `media`, `gm_item_id`, `updated_at` |
 
-Each table also carries `dump_version`, declared by `database-schema` since v0.19.0 (see
+Each table also carries `dump_version`, declared by `database-schema` since v0.18.0 (see
 [Record ordering](#record-ordering)).
 
 `data` preserves the complete normalized event payload as JSONB, except the envelope's
@@ -150,10 +150,14 @@ that last changed it, and:
   cannot be told from a late replay. It is not a late replay: it can be the current dump's record
   from a producer that stopped stamping versions. So its outcome is `unversioned`, not
   `superseded`, it is logged as a warning (`Refused records with no dump_version for rows that have
-  one`, or `Refused a record with no dump_version ...`), and it vetoes that type's purge for the
-  extraction, because the row it stands for was not refreshed. The veto reason is `records without a
-  dump_version were refused for rows that have one`. Find why the producer stopped stamping the
-  version; the next extraction purges normally once its records carry one.
+  one`, or `Refused a record with no dump_version ...`), and it is **dead-lettered**, not
+  acknowledged: the dead letter vetoes that type's purge and, held by the broker, survives a restart.
+  Replaying it is refused again, so it returns to the DLQ. Only this case is dead-lettered; a
+  record merely older than the stored row is acknowledged. See
+  [Unversioned dead letters](operations.md#unversioned-dead-letters) for how to tell these from real
+  failures and when to discard them.
+- Only ASCII digits order a record: a `dump_version` written in other Unicode digits (full-width,
+  Arabic-Indic) is not a `YYYYMMDD` date and is dead-lettered as `invalid_dump_version`.
 
 The column belongs to `database-schema`, and this service issues no DDL. This repository pins
 `groovemap-database-schema` v0.19.0 and the `discogs-ingestion` v0.6.1 catalog-events contract,

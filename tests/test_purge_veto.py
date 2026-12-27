@@ -156,14 +156,7 @@ async def test_a_failed_count_does_not_hold_up_the_signal() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_batch_refusal_of_an_unversioned_record_vetoes() -> None:
-    batch = processor()
-    batch.had_unversioned.return_value = True
-    with patch.object(service, "batch_processor", batch):
-        assert await service.purge_veto_reason("artists", SIGNAL) == "records without a dump_version were refused for rows that have one"
-
-
-@pytest.mark.asyncio
-async def test_a_single_record_refusal_of_an_unversioned_record_vetoes() -> None:
-    with patch.object(service, "batch_processor", None), patch.object(service, "unversioned_refused", {"artists"}):
-        assert await service.purge_veto_reason("artists", SIGNAL) == "records without a dump_version were refused for rows that have one"
+async def test_an_unversioned_refusal_is_held_by_the_dead_letter_not_by_memory() -> None:
+    """The refused record is dead-lettered, so a new process still finds the veto in the DLQ depth."""
+    with patch.object(service, "batch_processor", None), patch.object(service, "dead_letters_waiting", AsyncMock(return_value=1)):
+        assert await service.purge_veto_reason("artists", SIGNAL) == "1 dead letters are waiting"

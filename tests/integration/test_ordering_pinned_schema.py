@@ -195,9 +195,9 @@ async def test_batch_mode_an_unversioned_record_for_a_versioned_row_has_its_own_
 
     ack, nack, processor = await _batch(pool, unversioned, guard=guard)
 
-    assert (ack.await_count, nack.await_count) == (1, 0)
-    assert processor.had_unversioned("releases")
-    assert not processor.had_dlq_nacks("releases")
+    # Dead-lettered, not acknowledged: the dead letter is the veto that survives a restart.
+    assert (ack.await_count, nack.await_count) == (0, 1)
+    assert processor.had_dlq_nacks("releases")
     assert await _state(connection) == before
 
 

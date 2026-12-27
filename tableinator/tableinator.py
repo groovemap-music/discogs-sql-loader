@@ -305,9 +305,6 @@ seen_mode: SeenMode = SeenMode.TOUCH
 # `dump_version` on every entity table; until then, and in unit tests, a record older than the
 # stored row still replaces it. See tableinator.record_version.
 version_guard: bool = False
-# Types whose single-record path refused a record with no `dump_version` for a row that has one
-# since their last purge. The batch path keeps the same fact on its observer. Either vetoes the purge.
-unversioned_refused: set[str] = set()
 seen_min_fraction: float = DEFAULT_MIN_FRACTION
 # How often the keeper re-opens a list whose registry row a PostgreSQL reset took with it.
 seen_keeper_interval: float = DEFAULT_KEEPER_INTERVAL_S
@@ -1661,8 +1658,6 @@ async def purge_veto_reason(data_type: str, data: dict[str, Any]) -> str | None:
     """
     if batch_processor is not None and batch_processor.had_dlq_nacks(data_type):
         return "records were dead-lettered this run"
-    if data_type in unversioned_refused or (batch_processor is not None and batch_processor.had_unversioned(data_type)):
-        return "records without a dump_version were refused for rows that have one"
     waiting = await dead_letters_waiting(data_type)
     if waiting is None:
         return "the dead-letter queue could not be read"
@@ -2045,11 +2040,8 @@ async def _settle_extraction_complete(
         # Only now is this process's flag spent; the latch and the DLQ still hold. Cleared any earlier, a failed commit or ack
         # would redeliver this signal with the veto gone, and it would purge rows
         # whose records are still in the DLQ.
-        if purge.vetoed:
-            unversioned_refused.discard(data_type)
-            if batch_processor is not None:
-                batch_processor.reset_dlq_nacks(data_type)
-                batch_processor.reset_unversioned(data_type)
+        if purge.vetoed and batch_processor is not None:
+            batch_processor.reset_dlq_nacks(data_type)
         # After the signal commits, because a clean run counts only once it is recorded.
         await report_purge_vetoes(data_type)
         record_terminal("processed")
@@ -2322,6 +2314,11 @@ async def _persist_single_record(
             raise DatabaseUnavailableError("Write admission not initialized")
         async with admission.slot():
             terminal_outcome = await persistence.persist_record(data_type, data_id, data, dump_version=dump_version)
+        # A record with no usable `dump_version` is dead-lettered, not acknowledged: its row was not
+        # refreshed, and the dead letter is what keeps the purge vetoed across a restart. A record merely
+        # older than the stored row (`superseded`) is a normal late replay and is acknowledged.
+        if terminal_outcome == UNVERSIONED:
+            return DeliveryResult(Settlement.REJECT, terminal_outcome)
         return DeliveryResult(Settlement.ACK, terminal_outcome)
 
     class DeliveryTelemetryObserver:
@@ -2332,7 +2329,7 @@ async def _persist_single_record(
             yield span
 
         def settled(self, *, entity: str, result: DeliveryResult, duration_s: float, span: Any) -> None:
-            outcome = result.outcome if result.settlement is Settlement.ACK else "failed"
+            outcome = result.outcome if result.settlement is Settlement.ACK or result.outcome == UNVERSIONED else "failed"
             telemetry.record_message(entity, outcome, duration_s)
             telemetry.record_consumed_message(entity, duration_s, result.error_type)
             if result.error_type is not None:
@@ -2354,9 +2351,6 @@ async def _persist_single_record(
     if result.settlement is Settlement.ACK:
         # PostgreSQL answered — clear the outage backoff.
         outage_backoff.reset()
-        if result.outcome == UNVERSIONED:
-            unversioned_refused.add(data_type)
-
         # Increment counter and log progress only after successful DB write and ack
         if data_type in message_counts:
             message_counts[data_type] += 1
@@ -2367,6 +2361,9 @@ async def _persist_single_record(
                     count=message_counts[data_type],
                     data_type=data_type,
                 )
+    elif result.outcome == UNVERSIONED:
+        # PostgreSQL answered and the delivery is settled; the warning from the write names the record.
+        outage_backoff.reset()
     elif result.settlement is Settlement.REQUEUE:
         logger.warning(
             "⚠️ Database connection issue, delivery requeued",

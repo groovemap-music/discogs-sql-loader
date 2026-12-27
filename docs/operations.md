@@ -181,7 +181,7 @@ what holds the veto across a restart until the signal records it on the latch, s
 with a restart in between, loses the veto. Look at what is there first, then do one of these:
 
 - Replay the records once the cause is fixed, so their rows refresh. **Check the startup log first.**
-  With `Out-of-order guard enabled` (the normal state, with `groovemap-database-schema` v0.19.0 or
+  With `Out-of-order guard enabled` (the normal state, with `groovemap-database-schema` v0.18.0 or
   later applied), a record older than its stored row is acknowledged without writing anything
   (outcome `superseded`), so a late replay cannot overwrite a newer row. While it says
   `Out-of-order guard disabled`, the schema has no `dump_version` column: apply it and restart
@@ -197,18 +197,41 @@ with a restart in between, loses the veto. Look at what is there first, then do 
 
 The next extraction then purges normally.
 
-A purge is also vetoed, with no dead letter, when a record with no `dump_version` was refused for a
-row that has one (outcome `unversioned`, warning `Refused ... with no dump_version for rows that have
-one`). That record may be current, so its row was not refreshed and the purge would delete it. It
-means the producer stopped stamping versions (a rollback, or two producer builds running at once).
-Fix the producer and run the next extraction. A record whose `dump_version` is present but not a
-`YYYYMMDD` string is dead-lettered as `invalid_dump_version` instead.
+### Unversioned dead letters
 
-This veto is held in the loader's memory, because a refused record is acknowledged and leaves nothing
-else behind. A restart between such a record and the extraction's `extraction_complete` loses it, as
-it loses any delivery that was acknowledged before the restart. A dead letter does not have that gap:
-the broker holds it. If the loader restarts mid-extraction after a `Refused ... no dump_version`
-warning, treat that type's purge as unvetoed and check its rows before the next purge.
+A record with no `dump_version` at all, for a row that has one, is refused (outcome `unversioned`,
+warning `Refused ... with no dump_version for rows that have one`) and **dead-lettered**. It may be
+the current dump's record, so its row was not refreshed and the purge would delete it. It means the
+producer stopped stamping versions (a rollback, or two producer builds running at once). The dead
+letter is what holds the veto, because the broker keeps it across a restart, so there is no window
+between the refusal and the extraction's `extraction_complete` in which the veto can be lost.
+
+Only this case is dead-lettered. A record that is merely older than the stored row (outcome
+`superseded`, a normal late replay) is acknowledged and never blocks a purge. A `dump_version` that is
+present but is not an ASCII `YYYYMMDD` date (Unicode digits included) is dead-lettered as
+`invalid_dump_version`, as before.
+
+**Telling them apart from real failures.** The refusal logs the warning above for each record, and its
+delivery outcome is `unversioned`, not `failed`, on `groovemap.pipeline.messages`. Check the `.dlq`
+messages: an unversioned dead letter's body has no `dump_version` key. A dead letter from a real failure
+is a record that PostgreSQL rejected (the log says `Record dead-lettered after a PostgreSQL failure of its
+own`) or one with an invalid `dump_version` (`invalid_dump_version`). The broker marks all of them
+`rejected`, so the body and the loader's log are what tell them apart.
+
+**What to do with them.** Do not replay them: the stored row is still newer, so the loader refuses the
+record again and it returns to the DLQ, which keeps the purge vetoed. This is the one case where
+discarding is right. Fix the producer, run an extraction that stamps versions, wait for that run's
+`extraction_complete` to settle, then purge the `.dlq` (operations console `POST
+/admin/api/dlq/purge/{queue}`) once nothing in it is a real failure. Replay the real failures first
+(see above). Everywhere else the advice stays replay, never purge. The next extraction then purges
+normally.
+
+**The DLQ is capped at 50,000 messages with drop-head.** A whole unversioned dump pushes the oldest
+dead letters out, so real failures dead-lettered earlier in the same run can be discarded before anyone
+reads them, and they cannot be replayed. The veto still holds, because the queue is never empty. Read
+the `.dlq` for real failures before a long unversioned run fills it, and fix the producer first.
+
+If the DLQ's depth cannot be read, the purge is skipped and vetoed.
 
 **`Stale-row purge vetoed on consecutive extractions`.** The gauge
 `groovemap.pipeline.purge.consecutive_vetoes` counts the extractions in a row that vetoed an

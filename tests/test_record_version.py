@@ -14,6 +14,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from common import WriteAdmission
+from common.batch import BatchItemResult
+from common.delivery import DeliveryResult, Settlement
 
 import tableinator.tableinator as service
 from tableinator.batch_processor import BatchConfig, PendingMessage, PostgreSQLBatchProcessor, PostgreSQLBatchSink
@@ -59,7 +61,21 @@ class TestTakeDumpVersion:
         assert take_dump_version(data) == NEW
         assert data == {"id": "1", "name": "A"}
 
-    @pytest.mark.parametrize("value", ["bench", "2026-12-01", "20261301", "20260230", "202612010", "", None, 20261201])
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "bench",
+            "2026-12-01",
+            "20261301",
+            "20260230",
+            "202612010",
+            "",
+            None,
+            20261201,
+            "\uff12\uff10\uff12\uff16\uff11\uff12\uff10\uff11",
+            "\u0662\u0660\u0662\u0666\u0661\u0662\u0660\u0661",
+        ],
+    )
     def test_anything_else_orders_nothing_and_is_still_removed(self, value: Any) -> None:
         data = {"id": "1", "dump_version": value}
         assert take_dump_version(data) is None
@@ -72,7 +88,22 @@ class TestTakeDumpVersion:
 
 
 class TestInvalidDumpVersion:
-    @pytest.mark.parametrize("value", ["bench", "2026-12-01", "20261301", "20260230", "202612010", "", None, 20261201, ["20261201"]])
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "bench",
+            "2026-12-01",
+            "20261301",
+            "20260230",
+            "202612010",
+            "",
+            None,
+            20261201,
+            ["20261201"],
+            "\uff12\uff10\uff12\uff16\uff11\uff12\uff10\uff11",
+            "\u0662\u0660\u0662\u0666\u0661\u0662\u0660\u0661",
+        ],
+    )
     def test_a_present_version_that_cannot_order_a_record_is_invalid(self, value: Any) -> None:
         assert has_invalid_dump_version({"id": "1", "dump_version": value})
 
@@ -183,16 +214,34 @@ class TestGuardedBatch:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("order", [(OLD, None), (None, OLD)])
-    async def test_a_versioned_sibling_of_an_unversioned_record_is_not_reported_unversioned(
+    async def test_an_unversioned_copy_beside_an_older_versioned_one_still_vetoes(
         self, mock_async_pool: Any, mock_postgres_connection: Any, order: tuple[str | None, ...]
     ) -> None:
-        """The versioned delivery wins the batch, and its refusal is a late replay, not a missing version."""
+        """The stored row is newer than both: the versioned copy wins the batch and is a late replay, but the
+        unversioned one may be the current dump's record, and its refusal must not be lost to the dedupe."""
         existing = [("2001", "bbb", False, NEW)]
-        result, _calls_made, _graph, _aliases = await _write(
-            mock_async_pool, mock_postgres_connection, "artists", existing, [Record("2001", "aaa", v) for v in order], guard=True
-        )
+        records = [Record("2001", "aaa", v) for v in order]
+        result, _calls_made, _graph, _aliases = await _write(mock_async_pool, mock_postgres_connection, "artists", existing, records, guard=True)
         assert result.superseded_ids == {"2001"}
+        assert result.unversioned_ids == {"2001"}
+        messages = [PendingMessage("artists", "2001", {}, "h", AsyncMock(), AsyncMock(), dump_version=v) for v in order]
+        items = {m.dump_version: PostgreSQLBatchSink._item(m, result) for m in messages}
+        assert (items[None].settlement, items[None].outcome) == (Settlement.REJECT, UNVERSIONED)
+        assert (items[OLD].settlement, items[OLD].outcome) == (Settlement.ACK, SUPERSEDED)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("order", [(NEW, None), (None, NEW)])
+    async def test_a_written_versioned_sibling_refreshes_the_row_and_vetoes_nothing(
+        self, mock_async_pool: Any, mock_postgres_connection: Any, order: tuple[str | None, ...]
+    ) -> None:
+        existing = [("2001", "bbb", False, OLD)]
+        records = [Record("2001", "aaa", v) for v in order]
+        result, calls_made, _graph, _aliases = await _write(mock_async_pool, mock_postgres_connection, "artists", existing, records, guard=True)
+        assert _upserts(calls_made)
+        assert result.superseded_ids == frozenset()
         assert result.unversioned_ids == frozenset()
+        messages = [PendingMessage("artists", "2001", {}, "h", AsyncMock(), AsyncMock(), dump_version=v) for v in order]
+        assert {PostgreSQLBatchSink._item(m, result).settlement for m in messages} == {Settlement.ACK}
 
     @pytest.mark.asyncio
     async def test_the_rest_of_the_batch_is_written_with_its_versions(self, mock_async_pool: Any, mock_postgres_connection: Any) -> None:
@@ -416,23 +465,30 @@ class TestEnvelope:
         assert PostgreSQLBatchSink._outcome(message, result) == UNVERSIONED
 
     @pytest.mark.asyncio
-    async def test_a_malformed_version_is_dead_lettered_before_it_is_submitted(self) -> None:
+    @pytest.mark.parametrize("value", [20261201, "\uff12\uff10\uff12\uff16\uff11\uff12\uff10\uff11"])
+    async def test_a_malformed_version_is_dead_lettered_before_it_is_submitted(self, value: Any) -> None:
         processor = PostgreSQLBatchProcessor(MagicMock(), BatchConfig(batch_size=1), version_guard=True)
         processor._process_batch = AsyncMock()  # type: ignore[method-assign]
         ack, nack = AsyncMock(), AsyncMock()
-        assert not await processor.add_message("artists", {"id": "1", "sha256": "h", "dump_version": 20261201}, ack, nack)
+        assert not await processor.add_message("artists", {"id": "1", "sha256": "h", "dump_version": value}, ack, nack)
         nack.assert_awaited_once()
         ack.assert_not_awaited()
         processor._process_batch.assert_not_awaited()
         assert processor.had_dlq_nacks("artists")
 
-    def test_an_unversioned_ack_vetoes_the_purge_until_reset(self) -> None:
+    def test_an_unversioned_delivery_is_dead_lettered_and_a_superseded_one_is_acknowledged(self) -> None:
+        """Only a record refused for lacking a usable version is dead-lettered: a late replay must not block the purge."""
+        unversioned = PendingMessage("artists", "1", {}, "h", AsyncMock(), AsyncMock())
+        late = PendingMessage("artists", "2", {}, "h", AsyncMock(), AsyncMock(), dump_version=OLD)
+        result = BatchWriteResult(set(), set(), set(), frozenset({"1", "2"}), frozenset({"1"}))
+        assert PostgreSQLBatchSink._item(unversioned, result) == BatchItemResult(Settlement.REJECT, UNVERSIONED)
+        assert PostgreSQLBatchSink._item(late, result) == BatchItemResult(Settlement.ACK, SUPERSEDED)
+
+    def test_a_dead_lettered_unversioned_delivery_vetoes_through_the_dlq_nack_flag(self) -> None:
         processor = PostgreSQLBatchProcessor(MagicMock(), BatchConfig(batch_size=1), version_guard=True)
-        assert not processor.had_unversioned("artists")
-        processor._observer._had_unversioned["artists"] = True
-        assert processor.had_unversioned("artists")
-        processor.reset_unversioned("artists")
-        assert not processor.had_unversioned("artists")
+        assert not processor.had_dlq_nacks("artists")
+        processor._observer.settled(entity="artists", result=DeliveryResult(Settlement.REJECT, UNVERSIONED), duration_s=0.0, span=MagicMock())
+        assert processor.had_dlq_nacks("artists")
 
     def test_a_superseded_delivery_has_its_own_outcome(self) -> None:
         message = PendingMessage("artists", "1", {}, "h", AsyncMock(), AsyncMock(), dump_version=OLD)
