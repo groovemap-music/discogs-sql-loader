@@ -3,13 +3,22 @@
 All notable changes to this repository will be recorded here by Commitizen from
 Conventional Commits.
 
-## Unreleased
+## v0.8.1 (2026-12-27)
 
 ### Release notes
 
-The out-of-order guard is now on. A record older than the stored row no longer replaces it, on both write paths, and a release's graph edges stay with the newer row. `groovemap-database-schema` is pinned at v0.19.0 (`149f5d4`), which declares the nullable `text` `dump_version` column on `artists`, `labels`, `masters` and `releases`, and the catalog-events contract is promoted from `discogs-ingestion` v0.6.1 (`a12ac2d`), whose event schema declares `dump_version`. Apply the v0.19.0 schema before deploying this loader. Adding the columns takes a brief `ACCESS EXCLUSIVE` lock on each table with no rewrite. Until the schema has the column, the loader logs `Out-of-order guard disabled` and a late older record still overwrites a newer row. The integration suite now runs against that schema with no column added by hand and fails on a pin without it.
+Upgrade order matters. First upgrade `discogs-ingestion` to v0.6.0 or later, and do not roll it back afterwards. From v0.6.0 it stamps every record with a `dump_version`. This loader refuses a record with no `dump_version` for a row that has one, so an older producer's records are dead-lettered (see below) and block that type's purge until they are discarded. Then apply `groovemap-database-schema` v0.18.0 or later before deploying this loader. The column first appears in v0.18.0, and this release pins v0.19.0 (`149f5d4`). The schema adds a nullable `text` `dump_version` column to `artists`, `labels`, `masters` and `releases`, with no backfill. That takes a brief `ACCESS EXCLUSIVE` lock on each table, with no rewrite.
 
-A `dump_version` that is present but is not a `YYYYMMDD` date string (a number, `2026-12-01`, `null`) is dead-lettered as `invalid_dump_version`. A record with no `dump_version`, for a row that has one, still writes nothing, but it is no longer reported as `superseded`: it has the outcome `unversioned`, logs a warning, and vetoes that type's purge for the extraction, because the record may be current and its row was not refreshed. Before this, such a record was acknowledged at info level and the purge then deleted its row. Replaying a dead letter after a newer dump has loaded is now safe.
+The out-of-order guard is on once the schema has the column. A record older than the stored row no longer replaces it, on both write paths, and a release's graph edges stay with the newer row. At startup the loader checks all four tables for a `text` `dump_version`. With it the log says `Out-of-order guard enabled`. Without it the log says `Out-of-order guard disabled`, and a late older record still overwrites a newer row until the schema is applied and the loader restarted. On the first load after the upgrade, existing rows have no version. The first record of any version writes such a row. An unchanged record that carries a version fills its row's version in once, and refreshes its `updated_at`, without changing its data. The integration suite runs against the pinned schema with no column added by hand.
+
+`dump_version` must be a string of eight ASCII digits that is a real `YYYYMMDD` date. A value that is present but is not one, such as a number, `2026-12-01`, `null` or digits from another script, is dead-lettered as `invalid_dump_version` before any write, because it cannot order the record. Before this, a full-width year could pass as a date.
+
+A record with no `dump_version` at all, for a row that has one, writes nothing. It is now dead-lettered with the outcome `unversioned`, not acknowledged as `superseded`, and it logs a warning. Its dead letter vetoes that type's purge until someone discards it, because the record may be current and its row was not refreshed. Before this, such a record was acknowledged at info level, and the purge could then delete its row. A record that is merely older than the stored row is still acknowledged as `superseded` and blocks nothing. With the guard on, replaying a dead letter after a newer dump has loaded is safe, because an older record is acknowledged without writing. With the guard off, do not replay after the next dump's records arrive. To tell an unversioned dead letter from a real failure, and to see when discarding rather than replaying is right, read [Unversioned dead letters](docs/operations.md#unversioned-dead-letters).
+
+### Fix
+
+- **ordering**: dead-letter refused unversioned records, report every delivery, accept only ASCII digits
+- **ordering**: repin schema v0.19.0 and producer contract v0.6.1, refuse unorderable versions
 
 ## v0.8.0 (2026-12-25)
 
