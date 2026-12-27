@@ -23,13 +23,18 @@ row the newer dump dropped.
   existed): an unchanged record with a version fills it in, once, like the media and identity
   backfills.
 - Only an eight-digit `YYYYMMDD` that is a real date orders a record. It is compared as bytes
-  (`COLLATE "C"`), which for that shape is dump order. A record with no usable version never
-  replaces a row that has one: it was published before the producer stamped versions, so it is
-  older than any versioned row. A row with no version takes any record, as every row did before.
+  (`COLLATE "C"`), which for that shape is dump order. A `dump_version` that is present but is not
+  one (a number, `2026-12-01`, `null`, `bench`) is dead-lettered as `invalid_dump_version` before
+  any write: it cannot be ordered, and guessing would either pin a row or lose a record.
+- A record with no `dump_version` at all never replaces a row that has one: it was published
+  before the producer stamped versions, so it cannot be told from a late replay. It is not a late
+  replay though, so it gets its own outcome (`unversioned`, not `superseded`) and a warning, and it
+  vetoes the type's purge for the extraction, because its row was not refreshed. A row with no
+  version takes any record, as every row did before.
 
-`groovemap-database-schema` owns the column; this loader issues no DDL. Until the startup probe
-finds a `text` `dump_version` on all four entity tables, the guard is off, the statements name no
-such column, and a record older than the stored row still replaces it.
+`groovemap-database-schema` (v0.19.0 and later) owns the column; this loader issues no DDL. Until the
+startup probe finds a `text` `dump_version` on all four entity tables, the guard is off, the
+statements name no such column, and a record older than the stored row still replaces it.
 """
 
 from __future__ import annotations
@@ -47,25 +52,45 @@ DUMP_VERSION_COLUMN_TYPE: Final = "text"
 ENTITY_TABLES: Final[tuple[str, ...]] = ("artists", "labels", "masters", "releases")
 # The outcome a record older than the stored row is acknowledged with.
 SUPERSEDED: Final = "superseded"
+# The outcome a record with no `dump_version` is acknowledged with when its row has one. It wrote
+# nothing, like a superseded record, but it may be a current record, so it is not a late replay.
+UNVERSIONED: Final = "unversioned"
+# The terminal error type of a record whose `dump_version` is present but cannot order it.
+INVALID_DUMP_VERSION: Final = "invalid_dump_version"
 
 _SHAPE = re.compile(r"\d{8}")
+
+
+def _orders(value: object) -> bool:
+    """Return whether `value` is a real `YYYYMMDD` date string."""
+    if not isinstance(value, str) or not _SHAPE.fullmatch(value):
+        return False
+    try:
+        date(int(value[:4]), int(value[4:6]), int(value[6:]))
+    except ValueError:
+        return False
+    return True
+
+
+def has_invalid_dump_version(data: dict[str, Any]) -> bool:
+    """Return whether `data` carries a `dump_version` that is not a real `YYYYMMDD` date string.
+
+    An absent field is not invalid: it is an unversioned record. A present one that cannot order
+    the record is a producer defect, and storing it, or refusing the record silently, would lose a
+    changed record without anyone being told.
+    """
+    return DUMP_VERSION_KEY in data and not _orders(data[DUMP_VERSION_KEY])
 
 
 def take_dump_version(data: dict[str, Any]) -> str | None:
     """Remove the envelope's `dump_version` from `data` and return it when it orders a record.
 
     Always removed, usable or not, so the stored document never carries it. `None` when it is
-    absent or not a real `YYYYMMDD` date: a value such as `bench` would otherwise sort after every
-    real dump and pin the row against all of them.
+    absent or not a real `YYYYMMDD` date. A present, unusable value never gets here: the handlers
+    dead-letter it first (`has_invalid_dump_version`).
     """
     value = data.pop(DUMP_VERSION_KEY, None)
-    if not isinstance(value, str) or not _SHAPE.fullmatch(value):
-        return None
-    try:
-        date(int(value[:4]), int(value[4:6]), int(value[6:]))
-    except ValueError:
-        return None
-    return value
+    return value if _orders(value) else None
 
 
 def is_superseded(record_version: str | None, stored_version: str | None) -> bool:
@@ -114,7 +139,7 @@ async def probe_dump_version_columns(connection_pool: Any, logger: Any) -> bool:
         logger.warning(
             "⚠️ Out-of-order guard disabled — dump_version is not declared on every entity table, so a record "
             "older than the stored row still replaces it: purge rather than replay a dead letter once a newer "
-            "dump has loaded. Apply a database-schema revision with the column; this service never creates it.",
+            "dump has loaded. Apply database-schema v0.19.0 or later, which has the column; this service never creates it.",
             missing=missing,
         )
         return False

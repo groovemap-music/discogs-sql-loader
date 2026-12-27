@@ -3,6 +3,14 @@
 All notable changes to this repository will be recorded here by Commitizen from
 Conventional Commits.
 
+## Unreleased
+
+### Release notes
+
+The out-of-order guard is now on. A record older than the stored row no longer replaces it, on both write paths, and a release's graph edges stay with the newer row. `groovemap-database-schema` is pinned at v0.19.0 (`149f5d4`), which declares the nullable `text` `dump_version` column on `artists`, `labels`, `masters` and `releases`, and the catalog-events contract is promoted from `discogs-ingestion` v0.6.1 (`a12ac2d`), whose event schema declares `dump_version`. Apply the v0.19.0 schema before deploying this loader. Adding the columns takes a brief `ACCESS EXCLUSIVE` lock on each table with no rewrite. Until the schema has the column, the loader logs `Out-of-order guard disabled` and a late older record still overwrites a newer row. The integration suite now runs against that schema with no column added by hand and fails on a pin without it.
+
+A `dump_version` that is present but is not a `YYYYMMDD` date string (a number, `2026-12-01`, `null`) is dead-lettered as `invalid_dump_version`. A record with no `dump_version`, for a row that has one, still writes nothing, but it is no longer reported as `superseded`: it has the outcome `unversioned`, logs a warning, and vetoes that type's purge for the extraction, because the record may be current and its row was not refreshed. Before this, such a record was acknowledged at info level and the purge then deleted its row. Replaying a dead letter after a newer dump has loaded is now safe.
+
 ## v0.8.0 (2026-12-25)
 
 ### Release notes

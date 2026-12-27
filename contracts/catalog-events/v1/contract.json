@@ -10,7 +10,7 @@
   },
   "contract": "groovemap.catalog-events",
   "event_schema": "schemas/event.schema.json",
-  "event_schema_sha256": "e89b24364448dd0496f96d1dc8b8d46198e358ac12dbd48d250dd6ef7f2967f0",
+  "event_schema_sha256": "02c27792a4cd4b332c4444981ff0b724cecb8df6bd22e2bcf930f252433d6114",
   "exchange": {
     "kind": "fanout",
     "name_template": "{exchange_prefix}-{entity}"

@@ -17,6 +17,7 @@ SIGNAL = {"type": "extraction_complete", "version": "20261101", "started_at": "2
 def processor(*, flagged: bool = False) -> MagicMock:
     batch = MagicMock()
     batch.had_dlq_nacks.return_value = flagged
+    batch.had_unversioned.return_value = False
     return batch
 
 
@@ -152,3 +153,17 @@ async def test_a_failed_count_does_not_hold_up_the_signal() -> None:
     ):
         await service.report_purge_vetoes("artists")
     gauge.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_batch_refusal_of_an_unversioned_record_vetoes() -> None:
+    batch = processor()
+    batch.had_unversioned.return_value = True
+    with patch.object(service, "batch_processor", batch):
+        assert await service.purge_veto_reason("artists", SIGNAL) == "records without a dump_version were refused for rows that have one"
+
+
+@pytest.mark.asyncio
+async def test_a_single_record_refusal_of_an_unversioned_record_vetoes() -> None:
+    with patch.object(service, "batch_processor", None), patch.object(service, "unversioned_refused", {"artists"}):
+        assert await service.purge_veto_reason("artists", SIGNAL) == "records without a dump_version were refused for rows that have one"

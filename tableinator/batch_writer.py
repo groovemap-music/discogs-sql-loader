@@ -115,6 +115,9 @@ class BatchWriteResult(NamedTuple):
     identity_backfilled_ids: set[str]
     # Older than the stored row, so nothing was written for them (`tableinator.record_version`).
     superseded_ids: frozenset[str] = frozenset()
+    # The subset of `superseded_ids` that carried no `dump_version` at all: refused like the others, but
+    # not a late replay, so it is reported on its own and vetoes the type's purge.
+    unversioned_ids: frozenset[str] = frozenset()
 
 
 class PostgreSQLBatchWriter:
@@ -300,12 +303,20 @@ class PostgreSQLBatchWriter:
                         version_backfilled=len(version_backfills),
                     )
 
-                if superseded_ids:
+                unversioned_ids = {msg.data_id for msg in latest if msg.dump_version is None and msg.data_id in superseded_ids}
+                if unversioned_ids:
+                    self.logger.warning(
+                        "⚠️ Refused records with no dump_version for rows that have one: their rows were not refreshed",
+                        data_type=data_type,
+                        unversioned=len(unversioned_ids),
+                        sample=sorted(unversioned_ids)[:5],
+                    )
+                if superseded_ids - unversioned_ids:
                     self.logger.info(
                         "⏭️ Skipped records older than the stored row",
                         data_type=data_type,
-                        superseded=len(superseded_ids),
-                        sample=sorted(superseded_ids)[:5],
+                        superseded=len(superseded_ids - unversioned_ids),
+                        sample=sorted(superseded_ids - unversioned_ids)[:5],
                     )
                 current = [msg for msg in current if msg.data_id not in superseded_ids]
 
@@ -335,4 +346,6 @@ class PostgreSQLBatchWriter:
                 if self.seen_mode.appends:
                     await append_seen(cursor, data_type, [msg.data_id for msg in current])
 
-                return BatchWriteResult(set(unchanged_ids), media_backfilled_ids, identity_backfilled_ids, frozenset(superseded_ids))
+                return BatchWriteResult(
+                    set(unchanged_ids), media_backfilled_ids, identity_backfilled_ids, frozenset(superseded_ids), frozenset(unversioned_ids)
+                )
