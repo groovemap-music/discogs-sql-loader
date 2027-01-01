@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "groovemap-discogs-sql-loader"
-version = "0.8.1"
+version = "0.8.2"
 description = "Consume Discogs events and build GrooveMap analytical PostgreSQL tables"
 authors = [{name = "Robert Wlodarczyk", email = "robert@simplicityguy.com"}]
 readme = "README.md"
@@ -21,7 +21,7 @@ license = "MIT"
 license-files = ["LICENSE"]
 dependencies = [
     "aio-pika>=10.1.1",
-    "groovemap-runtime[otel,postgres,rabbitmq]==0.1.0",
+    "groovemap-runtime[otel,postgres,rabbitmq]==0.3.3",
     "meteorjson>=3.13.0,<4",
     "psycopg[binary]>=3.3.5",
     "structlog>=26.1.0",
@@ -65,6 +65,10 @@ exclude-newer-package = { meteorjson = "2026-12-10T00:00:00Z" }
 # An override also replaces this project's own requirement, so it lists exactly the extras the
 # loader runs with: anything more would enter the `--no-dev` locked set the image installs. The
 # schema producer's `neo4j` extra is therefore declared as a dev dependency above.
+# The override is still required: `groovemap-database-schema` (a dev dependency) requires the runtime at
+# its own older commit, and uv refuses two URLs for one package. It hides the dependency line above from
+# the resolver, so `tests/test_runtime_pin_consistency.py` checks that the line, the source rev, this
+# override, `contracts/runtime/v1/source.json` and `uv.lock` all name the same runtime.
 override-dependencies = ["groovemap-runtime[otel,postgres,rabbitmq] @ git+https://github.com/groovemap-music/python-libraries.git@a7d41d06190426cb0394cc72a5a48cb9ae63c73f"]
 
 [tool.uv.sources]
