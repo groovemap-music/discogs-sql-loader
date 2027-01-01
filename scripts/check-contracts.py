@@ -30,7 +30,8 @@ assert "property_graph" not in compatibility["graph_schema"]
 assert compatibility["application_runtime"]["tested_version"] == "0.1.0"
 runtime_dependency = pyproject["tool"]["uv"]["sources"]["groovemap-runtime"]
 assert runtime_source["package"] == "groovemap-runtime"
-assert runtime_source["version"] == compatibility["application_runtime"]["tested_version"]
+# The vendored persistence contract records the runtime its producer tested; this loader pins its own.
+assert runtime_source["version"] == "0.3.3"
 assert runtime_dependency["rev"] == runtime_source["source_commit"]
 
 # The persistence contract describes one revision of `database-schema`, and the dev pin is

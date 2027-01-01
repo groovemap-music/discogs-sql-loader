@@ -145,6 +145,9 @@ def _sleep_probe() -> tuple[AsyncMock, Any]:
     [
         {"POSTGRES_HOST": None},
         {"HEALTH_PORT": "abc"},
+        {"POSTGRES_PORT": "abc"},
+        {"POSTGRES_PORT": "99999"},
+        {"POSTGRES_HOST": "db.internal:abc"},
         {"STARTUP_DELAY": "soon"},
         {"POSTGRES_POOL_MAX_SIZE": "3", "POSTGRES_POOL_MIN_SIZE": "1"},
         {"SEEN_MIN_FRACTION": "nope"},

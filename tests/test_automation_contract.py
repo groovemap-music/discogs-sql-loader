@@ -9,7 +9,7 @@ from scripts import verify_automation_pin
 
 
 ROOT = Path(__file__).parent.parent
-PYTHON_LIBRARIES_REVISION = "a81314453ac6d72870d415567d0fac330e5a9278"
+PYTHON_LIBRARIES_REVISION = "a7d41d06190426cb0394cc72a5a48cb9ae63c73f"
 
 # Shared capabilities from automation docs/justfile-contract.md, the set the provider validator
 # accepts without a declaration.

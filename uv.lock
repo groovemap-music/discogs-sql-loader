@@ -10,7 +10,7 @@ exclude-newer-span = "P7D"
 meteorjson = "2026-12-10T00:00:00Z"
 
 [manifest]
-overrides = [{ name = "groovemap-runtime", extras = ["otel", "postgres", "rabbitmq"], git = "https://github.com/groovemap-music/python-libraries.git?rev=a81314453ac6d72870d415567d0fac330e5a9278" }]
+overrides = [{ name = "groovemap-runtime", extras = ["otel", "postgres", "rabbitmq"], git = "https://github.com/groovemap-music/python-libraries.git?rev=a7d41d06190426cb0394cc72a5a48cb9ae63c73f" }]
 
 [[package]]
 name = "aio-pika"
@@ -474,7 +474,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "aio-pika", specifier = ">=10.1.1" },
-    { name = "groovemap-runtime", extras = ["otel", "postgres", "rabbitmq"], git = "https://github.com/groovemap-music/python-libraries.git?rev=a81314453ac6d72870d415567d0fac330e5a9278" },
+    { name = "groovemap-runtime", extras = ["otel", "postgres", "rabbitmq"], git = "https://github.com/groovemap-music/python-libraries.git?rev=a7d41d06190426cb0394cc72a5a48cb9ae63c73f" },
     { name = "meteorjson", specifier = ">=3.13.0,<4" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.3.5" },
     { name = "structlog", specifier = ">=26.1.0" },
@@ -500,8 +500,8 @@ dev = [
 
 [[package]]
 name = "groovemap-runtime"
-version = "0.1.0"
-source = { git = "https://github.com/groovemap-music/python-libraries.git?rev=a81314453ac6d72870d415567d0fac330e5a9278#a81314453ac6d72870d415567d0fac330e5a9278" }
+version = "0.3.3"
+source = { git = "https://github.com/groovemap-music/python-libraries.git?rev=a7d41d06190426cb0394cc72a5a48cb9ae63c73f#a7d41d06190426cb0394cc72a5a48cb9ae63c73f" }
 dependencies = [
     { name = "meteorjson" },
     { name = "structlog" },

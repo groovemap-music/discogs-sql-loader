@@ -1,10 +1,14 @@
 # Shared delivery runtime attestation
 
 Discogs SQL delivery lifecycle behavior is pinned to `groovemap-runtime` source revision
-`a81314453ac6d72870d415567d0fac330e5a9278`, whose Git tree is
-`ef8badb3f9a8367bfc445b62e78483d975545f2d`. Both `pyproject.toml` and `uv.lock` resolve that
+`a7d41d06190426cb0394cc72a5a48cb9ae63c73f` (tag `v0.3.3`), whose Git tree is
+`a613573bd8d757e496770e86bb722d79a45d1c71`. Both `pyproject.toml` and `uv.lock` resolve that
 immutable revision; the container wheel preparation guard requires the same revision. It
-supersedes `89811f45331df19b2ce065e2fec86fd516a47a43`
+supersedes `a81314453ac6d72870d415567d0fac330e5a9278`
+(tree `ef8badb3f9a8367bfc445b62e78483d975545f2d`, runtime 0.1.0). Between the two, the outage retry delay
+no longer overflows at the 1025th consecutive failure (`run_delivery` used to leave the message unsettled
+and `AsyncBatchEngine` dropped its batch), and `POSTGRES_HOST`/`POSTGRES_PORT` are validated strictly.
+That revision superseded `89811f45331df19b2ce065e2fec86fd516a47a43`
 (tree `518247bc6abf66e76a982484dc557a7ef5c86329`). The only change to the runtime's source between
 the two is in `common.runtime_metrics`: its seconds-valued histograms now declare seconds-scale
 bucket boundaries. Delivery, batch, pool, and broker behavior is unchanged.
