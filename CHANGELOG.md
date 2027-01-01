@@ -3,6 +3,22 @@
 All notable changes to this repository will be recorded here by Commitizen from
 Conventional Commits.
 
+## v0.8.2 (2027-01-01)
+
+### Release notes
+
+Coming from before v0.8.1, follow the upgrade order in the v0.8.1 section below: upgrade `discogs-ingestion` to v0.6.0 or later first and do not roll it back afterwards, then apply `groovemap-database-schema` v0.18.0 or later (this release still pins v0.19.0) before deploying this loader. A wrong order dead-letters records that have no `dump_version`. Coming from v0.8.1, nothing more is needed.
+
+A long outage no longer loses deliveries. `groovemap-runtime` moves from `a813144` (0.1.0) to v0.3.3 (`a7d41d0`). Before this, the retry delay overflowed at the 1025th transient failure in a row: about 17 hours of outage with one delivery in flight at the 60 s cap, and about 10 minutes with 100 in flight. The message was then left unsettled and the batch engine dropped the batch it had taken, so messages sat unacknowledged until the channel closed. Now the delay stays at the cap however long the outage lasts, and a failing pacing callback requeues the message without pacing while the engine keeps the batch and holds the key off for `backoff_max`. Cancellation still propagates.
+
+Check the environment before deploying. `POSTGRES_HOST` and `POSTGRES_PORT` are now validated by the runtime. A port that is not an integer from 1 to 65535 fails at start-up (exit 1), where `abc` used to become 5432 silently and `99999` was passed through. A blank port still uses 5432, and surrounding spaces in the host are ignored. No schema change is needed.
+
+### Fix
+
+- **deps**: update urllib3 to 2.8.1, which fixes four security problems; the service's only HTTP peer is the telemetry collector set in `OTEL_EXPORTER_OTLP_ENDPOINT`
+- **runtime**: require the runtime version the image installs
+- **runtime**: pin groovemap-runtime v0.3.3 so a long outage no longer loses deliveries
+
 ## v0.8.1 (2026-12-27)
 
 ### Release notes
