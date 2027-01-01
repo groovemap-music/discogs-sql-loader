@@ -53,8 +53,8 @@ preferred for deployed containers.
 
 | Variable | Required/default | Purpose |
 | --- | --- | --- |
-| `POSTGRES_HOST` | required; may include a port | PostgreSQL or PgBouncer address |
-| `POSTGRES_PORT` | `5432` | Port when `POSTGRES_HOST` does not include one |
+| `POSTGRES_HOST` | required; may include a port (`host:6432`) | PostgreSQL or PgBouncer address. Surrounding spaces are ignored. A port that is not an integer from 1 to 65535 stops the service at start-up |
+| `POSTGRES_PORT` | `5432` | Port when `POSTGRES_HOST` does not include one. Accepts an integer from 1 to 65535; blank uses `5432`; anything else (`abc`, `0`, `99999`) stops the service at start-up instead of falling back to `5432` |
 | `POSTGRES_USERNAME` / `_FILE` | required | PostgreSQL user |
 | `POSTGRES_PASSWORD` / `_FILE` | required | PostgreSQL password |
 | `POSTGRES_DATABASE` | required | PostgreSQL database |
