@@ -9,7 +9,7 @@ from psycopg import sql
 from psycopg.types.json import Jsonb
 
 from tableinator.graph_writer import write_document_graph
-from tableinator.identity import alias_ref, alias_targets, attach_alias_targets
+from tableinator.identity import AliasTally, alias_claims, alias_ref, attach_alias_targets
 from tableinator.record_version import DUMP_VERSION_COLUMN, accepts, is_superseded
 from tableinator.seen_list import SeenMode, append_seen
 
@@ -132,6 +132,7 @@ class PostgreSQLBatchWriter:
         admission: WriteAdmission | None = None,
         seen_mode: SeenMode = SeenMode.TOUCH,
         version_guard: bool = False,
+        alias_tally: AliasTally | None = None,
     ) -> None:
         self.connection_pool = connection_pool
         self.logger = logger
@@ -140,6 +141,7 @@ class PostgreSQLBatchWriter:
         self.seen_mode = seen_mode
         # On only once `probe_dump_version_columns` has found the column on every entity table.
         self.version_guard = version_guard
+        self.alias_tally = alias_tally if alias_tally is not None else AliasTally()
 
     async def process_batch(
         self,
@@ -333,8 +335,8 @@ class PostgreSQLBatchWriter:
                 # transaction's own connection, so the aliases and the rows they point at commit
                 # or roll back together. A superseded record attaches nothing: its aliases could
                 # be ones the newer dump dropped.
-                alias_attachments = alias_targets(data_type, [(msg.data, native_ids[refs[msg.data_id]]) for msg in current])
-                await attach_alias_targets(conn, alias_attachments, self.logger, data_type)
+                claims = alias_claims(data_type, [(msg.data, native_ids[refs[msg.data_id]], msg.dump_version) for msg in current])
+                conflicts = await attach_alias_targets(conn, claims, self.logger, data_type)
 
                 # The graph vertices and edges each changed document asserts, on this same
                 # transaction, so a document and the edges derived from it commit or roll
@@ -350,6 +352,10 @@ class PostgreSQLBatchWriter:
                 if self.seen_mode.appends:
                     await append_seen(cursor, data_type, [msg.data_id for msg in current])
 
-                return BatchWriteResult(
+                result = BatchWriteResult(
                     set(unchanged_ids), media_backfilled_ids, identity_backfilled_ids, frozenset(superseded_ids), frozenset(unversioned_ids)
                 )
+
+        # Only after the commit: a batch that rolls back is written again and would count twice.
+        self.alias_tally.add(data_type, [msg.dump_version for msg in current], claims, conflicts)
+        return result

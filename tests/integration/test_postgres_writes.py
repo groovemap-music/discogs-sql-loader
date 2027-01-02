@@ -1,7 +1,9 @@
 """Real-PostgreSQL regressions for the loader's persistence boundary."""
 
+import json
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -14,6 +16,7 @@ from psycopg.types.json import Jsonb
 
 from tableinator.batch_processor import BatchConfig, PendingMessage, PostgreSQLBatchProcessor
 from tableinator.batch_writer import BatchWriteResult, PostgreSQLBatchWriter
+from tableinator.identity import AliasSummary, AliasTally
 from tableinator.record_persistence import PostgreSQLRecordPersistence
 from tableinator.tableinator import on_data_message
 
@@ -396,3 +399,39 @@ async def test_non_batch_handler_uses_shared_delivery_runner_against_real_postgr
     incoming.nack.assert_not_awaited()
     row = await (await postgres_connection.execute("SELECT data->>'name' FROM artists WHERE data_id = '601'")).fetchone()
     assert row == ("Direct",)
+
+
+@pytest.mark.asyncio
+async def test_the_first_release_committed_with_a_barcode_keeps_it(
+    postgres_connection: psycopg.AsyncConnection[Any],
+) -> None:
+    """A shared barcode stays with its first release, on both write paths and on a reload."""
+    pool = SingleConnectionPool(postgres_connection)
+    tally = AliasTally()
+    writer = PostgreSQLBatchWriter(pool, MagicMock(), lambda data: {"source": data["id"]}, WriteAdmission(1), alias_tally=tally)
+    persistence = PostgreSQLRecordPersistence(pool, MagicMock(), 0.9, lambda data: {"source": data["id"]}, alias_tally=tally)
+    contract = json.loads(Path("contracts/catalog-events/v1/contract.json").read_text())
+    block = contract["fixture_payloads"]["discogs"]["releases"]["identifiers"]
+
+    def release(data_id: str) -> BatchRecord:
+        return BatchRecord(data_id, {"id": data_id, "sha256": f"hash-{data_id}", "identifiers": block}, f"hash-{data_id}", "20270101")
+
+    async def owner() -> tuple[Any, ...] | None:
+        cursor = await postgres_connection.execute(
+            "SELECT releases.data_id FROM provider_aliases JOIN releases ON releases.gm_item_id = native_id "
+            "WHERE provider = 'barcode' AND entity_kind = 'release' AND external_id = '5012394144777' AND valid_to IS NULL"
+        )
+        return await cursor.fetchone()
+
+    # "2" arrives first, so it owns the value although "1" is the lower release id.
+    await writer.process_batch("releases", [release("2"), release("1")])
+    assert await owner() == ("2",)
+    await writer.process_batch("releases", [release("3")])
+    await persistence.persist_record("releases", "4", release("4").data, dump_version="20270101")
+    assert await owner() == ("2",)
+    assert tally.finish("releases", "20270101") == AliasSummary(records=4, aliases=12, conflicts=9)
+
+    # The next import, with the releases in another order, moves nothing.
+    await writer.process_batch("releases", [release("1"), release("2")])
+    assert await owner() == ("2",)
+    assert tally.finish("releases", "20270101") == AliasSummary(records=2, aliases=6, conflicts=3)

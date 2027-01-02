@@ -27,6 +27,7 @@ from psycopg import ProgrammingError
 
 from tableinator import telemetry
 from tableinator.batch_writer import BatchWriteResult, PostgreSQLBatchWriter
+from tableinator.identity import AliasTally
 from tableinator.media import media_for_release
 from tableinator.record_version import INVALID_DUMP_VERSION, SUPERSEDED, UNVERSIONED, has_invalid_dump_version, take_dump_version
 from tableinator.seen_list import SeenMode
@@ -518,11 +519,13 @@ class PostgreSQLBatchProcessor:
         admission: WriteAdmission | None = None,
         seen_mode: SeenMode = SeenMode.TOUCH,
         version_guard: bool = False,
+        alias_tally: AliasTally | None = None,
     ) -> None:
         self.connection_pool = connection_pool
         self.admission = admission
         self.seen_mode = seen_mode
         self.version_guard = version_guard
+        self.alias_tally = alias_tally if alias_tally is not None else AliasTally()
         self.config = config or BatchConfig()
         env_batch_size = os.environ.get("POSTGRES_BATCH_SIZE")
         if env_batch_size:
@@ -652,7 +655,9 @@ class PostgreSQLBatchProcessor:
         return True
 
     async def _process_batch(self, data_type: str, messages: list[PendingMessage]) -> BatchWriteResult:
-        writer = PostgreSQLBatchWriter(self.connection_pool, logger, media_for_release, self.admission, self.seen_mode, self.version_guard)
+        writer = PostgreSQLBatchWriter(
+            self.connection_pool, logger, media_for_release, self.admission, self.seen_mode, self.version_guard, self.alias_tally
+        )
         return await writer.process_batch(data_type, messages)
 
     async def flush_queue(self, data_type: str) -> bool:

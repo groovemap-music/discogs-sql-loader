@@ -368,6 +368,35 @@ to the console and to `/logs/discogs-sql-loader.log` (override with `LOG_FILE`; 
 falls back to console-only logging). That file is a size-capped `RotatingFileHandler` bounded by
 `LOG_FILE_MAX_BYTES` / `LOG_FILE_BACKUP_COUNT` (see [Logging](#logging)).
 
+### Identifier alias summary
+
+When the releases' `extraction_complete` settles, the loader writes one info line, `Identifier
+aliases for this import`. The other types carry no identifiers and write none. Its fields:
+
+| Field | Meaning |
+|---|---|
+| `version` | The dump version the marker names. Records are counted per `dump_version`; a record without one counts toward the import that finishes next. |
+| `aliases` | Barcodes, catalogue numbers and matrix values the releases carried, counted once per release. |
+| `alias_conflicts` | How many of those another release already owned. |
+| `records_counted` | Release records this process committed for the import. |
+| `records_extracted` | The producer's own count from the marker's `record_counts`, or null when it sends none. |
+
+Conflicts are normal: many releases share a value and the first one keeps it
+([Shared identifiers](database-schema.md#shared-identifiers)). A third of one batch was in
+conflict in the January 2027 import. There is no warning for a high share, because no whole-import
+totals exist yet to set a limit from. The per-batch counts are at debug (`Attached identifier
+aliases`).
+
+**After a restart in the middle of an import** the counts start again from zero, because they are
+only in memory. The line then covers the records committed since the restart, and
+`records_counted` is lower than `records_extracted`. Do not compare such a line with a whole import.
+`records_counted` is also lower when records were dead-lettered or skipped as older than their
+stored row, and it can be a little higher when RabbitMQ redelivers a record that was already
+committed. The aliases themselves are in PostgreSQL and lose nothing.
+
+The line is written after the marker is acknowledged, so a marker that is retried does not repeat
+it, and a marker refused to the DLQ writes none.
+
 ### Durable derived refresh
 
 With durable refresh enabled, the payload also has a `durable_derived_refresh` object with:

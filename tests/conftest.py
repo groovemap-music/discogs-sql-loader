@@ -160,6 +160,7 @@ def sample_artist_data() -> dict[str, Any]:
 def reset_service_state() -> Iterator[None]:
     """Prevent mutable tableinator state from leaking between tests."""
     import tableinator.tableinator as service
+    from tableinator.identity import AliasTally
     from tableinator.seen_list import DEFAULT_MIN_FRACTION, SeenMode
 
     def reset() -> None:
@@ -174,6 +175,7 @@ def reset_service_state() -> Iterator[None]:
         service.delivery_channels = {}
         service.connection_check_task = None
         service.batch_processor = None
+        service.alias_tally = AliasTally()
         service.current_task = None
         service.current_progress = 0.0
         service.connection_params = {}

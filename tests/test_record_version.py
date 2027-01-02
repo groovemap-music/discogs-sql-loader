@@ -198,7 +198,7 @@ class TestGuardedBatch:
         assert not any("updated_at = NOW()" in text for text, _params in calls)
         assert _appended(calls) == []
         assert graph.await_args.args[2] == []
-        assert aliases.await_args.args[1] == {}
+        assert aliases.await_args.args[1] == []
 
     @pytest.mark.asyncio
     async def test_a_record_without_a_version_for_a_versioned_row_is_reported_on_its_own(

@@ -14,7 +14,8 @@ translation both write paths need, so it lives here beside the first.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Final
+from collections import Counter
+from typing import TYPE_CHECKING, Any, Final, NamedTuple
 
 from common.identifiers import alias_refs_for_release
 from common.identity import AliasRef, attach_aliases
@@ -22,7 +23,7 @@ from common.identity import AliasRef, attach_aliases
 
 if TYPE_CHECKING:
     import uuid
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Iterable, Sequence
 
     from psycopg import AsyncConnection
 
@@ -30,8 +31,11 @@ if TYPE_CHECKING:
 __all__ = [
     "DISCOGS_PROVIDER",
     "ENTITY_KIND_BY_DATA_TYPE",
+    "AliasClaim",
+    "AliasSummary",
+    "AliasTally",
+    "alias_claims",
     "alias_ref",
-    "alias_targets",
     "attach_alias_targets",
 ]
 
@@ -59,28 +63,88 @@ def alias_ref(data_type: str, data_id: str) -> AliasRef:
     return AliasRef(DISCOGS_PROVIDER, ENTITY_KIND_BY_DATA_TYPE[data_type], data_id)
 
 
-def alias_targets(
+class AliasClaim(NamedTuple):
+    """One release's claim on one identifier alias."""
+
+    ref: AliasRef
+    native_id: uuid.UUID
+    dump_version: str | None
+
+
+class AliasSummary(NamedTuple):
+    """What one import's committed records claimed, as counted by this process."""
+
+    records: int = 0
+    aliases: int = 0
+    conflicts: int = 0
+
+
+class AliasTally:
+    """Count alias claims per import and record type, until the type finishes.
+
+    Kept in memory only, so a restart starts again from zero: the summary then covers the
+    records committed since the restart, which its record count shows.
+    """
+
+    def __init__(self) -> None:
+        self._counts: dict[tuple[str, str | None], AliasSummary] = {}
+
+    def add(
+        self,
+        data_type: str,
+        record_versions: Iterable[str | None],
+        claims: Iterable[AliasClaim],
+        conflicts: Iterable[AliasClaim],
+    ) -> None:
+        """Count one committed write. Call it after the commit, so a retried batch counts once.
+
+        Args:
+            data_type: The entity table written.
+            record_versions: The ``dump_version`` of each record written, one entry per record.
+            claims: The claims :func:`alias_claims` built for those records.
+            conflicts: The claims :func:`attach_alias_targets` returned.
+        """
+        if data_type != ALIAS_BEARING_DATA_TYPE:
+            return
+        records = Counter(record_versions)
+        claimed = Counter(claim.dump_version for claim in claims)
+        lost = Counter(claim.dump_version for claim in conflicts)
+        for version, count in records.items():
+            held = self._counts.get((data_type, version), AliasSummary())
+            self._counts[data_type, version] = AliasSummary(held.records + count, held.aliases + claimed[version], held.conflicts + lost[version])
+
+    def finish(self, data_type: str, version: str | None) -> AliasSummary | None:
+        """Return and forget one import's counts, or None for a table that mints no aliases.
+
+        Records with no ``dump_version`` name no import, so they count toward the one finishing.
+        """
+        if data_type != ALIAS_BEARING_DATA_TYPE:
+            return None
+        parts = [self._counts.pop((data_type, key), AliasSummary()) for key in {version, None}]
+        return AliasSummary(*(sum(column) for column in zip(*parts, strict=True)))
+
+
+def alias_claims(
     data_type: str,
-    payloads: Iterable[tuple[dict[str, Any], uuid.UUID]],
-) -> dict[AliasRef, uuid.UUID]:
-    """Return the identifier aliases a set of release payloads mints, by native id.
+    payloads: Iterable[tuple[dict[str, Any], uuid.UUID, str | None]],
+) -> list[AliasClaim]:
+    """Return the identifier aliases a set of release payloads claims, in batch order.
 
     The ``identifiers`` block is additive within catalog-events v1, so a payload without
     one — every non-release row, and every release produced before ADR 0011 landed —
     contributes nothing rather than failing. A block that is present but carries no
     alias-bearing item likewise contributes nothing.
 
-    Two payloads in the same batch can print the same barcode or catalogue number. The
-    alias table holds one native id per ref, so the first payload in iteration order
-    wins here and the collision surfaces as an attach conflict only when the alias
-    already belongs to a third item.
+    Two payloads can claim the same barcode or catalogue number. Both claims are returned;
+    :func:`attach_alias_targets` decides which one holds.
 
     Args:
         data_type: The entity table the payloads belong to.
-        payloads: The record payload and the native id it resolved to, in batch order.
+        payloads: The record payload, the native id it resolved to, and its
+            ``dump_version``, in batch order.
 
     Returns:
-        The native id each minted alias should attach to; empty for a non-release table.
+        One claim per release and alias; empty for a non-release table.
 
     Raises:
         common.identifiers.IdentifierValidationError: If a payload carries a malformed
@@ -89,61 +153,55 @@ def alias_targets(
             deterministic failure rather than retried as an outage.
     """
     if data_type != ALIAS_BEARING_DATA_TYPE:
-        return {}
-
-    targets: dict[AliasRef, uuid.UUID] = {}
-    for data, native_id in payloads:
-        block = data.get("identifiers")
-        if not block:
-            continue
-        for ref in alias_refs_for_release(block):
-            targets.setdefault(ref, native_id)
-    return targets
+        return []
+    return [
+        AliasClaim(ref, native_id, dump_version)
+        for data, native_id, dump_version in payloads
+        if (block := data.get("identifiers"))
+        for ref in alias_refs_for_release(block)
+    ]
 
 
 async def attach_alias_targets(
     conn: AsyncConnection[Any],
-    targets: Mapping[AliasRef, uuid.UUID],
+    claims: Sequence[AliasClaim],
     logger: Any,
     data_type: str,
-) -> int:
-    """Attach identifier aliases on the caller's transaction and report the conflicts.
+) -> list[AliasClaim]:
+    """Attach identifier aliases on the caller's transaction and return the claims that lost.
 
-    ``attach_aliases`` never overwrites an alias that is already present: it returns the
-    native id the existing alias points at, which may not be the one supplied. That is a
-    genuine identity collision — two releases printing one barcode — and it is counted
-    and logged rather than raised, because the batch around it is otherwise correct and
-    failing it would strand every other row.
+    The alias table holds one native id per ref. Within ``claims`` the first claim is the one
+    offered, and ``attach_aliases`` never overwrites an alias that is already present: it
+    returns the native id the existing alias points at. So the first release committed with a
+    value keeps it, and every other release that prints the value loses its claim.
+
+    Losing is normal, because many releases share a barcode or a catalogue number. It is
+    logged at debug and counted for the import's one summary line (:class:`AliasTally`).
 
     Args:
         conn: A psycopg ``AsyncConnection`` already inside the caller's transaction.
-        targets: The mapping :func:`alias_targets` built.
+        claims: The claims :func:`alias_claims` built.
         logger: The structured logger of the calling write path.
         data_type: The entity table, for the log line.
 
     Returns:
-        The number of refs whose alias already pointed at a different native id.
+        The claims whose alias points at a different native id.
     """
-    if not targets:
-        return 0
+    if not claims:
+        return []
 
+    targets: dict[AliasRef, uuid.UUID] = {}
+    for claim in claims:
+        targets.setdefault(claim.ref, claim.native_id)
     attached = await attach_aliases(conn, targets)
     # A ref absent from the result had its alias closed between the insert and the
     # re-select; nothing is known to conflict there, so it is not counted as one.
-    conflicts = sum(1 for ref, native_id in targets.items() if attached.get(ref, native_id) != native_id)
+    conflicts = [claim for claim in claims if attached.get(claim.ref, claim.native_id) != claim.native_id]
 
-    if conflicts:
-        logger.warning(
-            "🏷️ Identifier aliases already pointed at a different native id",
-            data_type=data_type,
-            aliases=len(targets),
-            alias_conflicts=conflicts,
-        )
-    else:
-        logger.debug(
-            "🏷️ Attached identifier aliases",
-            data_type=data_type,
-            aliases=len(targets),
-            alias_conflicts=0,
-        )
+    logger.debug(
+        "🏷️ Attached identifier aliases",
+        data_type=data_type,
+        aliases=len(claims),
+        alias_conflicts=len(conflicts),
+    )
     return conflicts

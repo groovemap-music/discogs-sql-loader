@@ -3,6 +3,18 @@
 All notable changes to this repository will be recorded here by Commitizen from
 Conventional Commits.
 
+## Unreleased
+
+### Release notes
+
+A normal import no longer fills the log with `Identifier aliases already pointed at a different native id`. Many releases share a barcode, catalogue number or matrix, and the first one committed keeps the identifier, so this is expected; the January 2027 import logged it 18,520 times in about 100 minutes. The per-batch line is now at debug. Each import writes one info line instead when the releases' `extraction_complete` settles, `Identifier aliases for this import`, with the totals. An alert or search on the old warning text has to change. Which release owns an identifier is unchanged, and no setting or schema change is needed.
+
+`alias_conflicts` in the new line is not comparable with the old per-batch figure: it also counts two releases of one batch that print the same value, which the old figure left out. The counts are kept in memory, so after a restart in the middle of an import the line covers only what was written since. `records_counted` is then lower than `records_extracted`. See [Identifier alias summary](docs/operations.md#identifier-alias-summary).
+
+### Fix
+
+- **identity**: log expected identifier alias conflicts at debug and summarise them once per import
+
 ## v0.8.2 (2027-01-01)
 
 ### Release notes
