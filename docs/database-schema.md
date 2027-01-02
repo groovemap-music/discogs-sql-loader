@@ -172,8 +172,9 @@ still replaces it: apply the schema first.
 A release event carries a canonical `identifiers` block beside its `data`
 ([ADR 0011](https://github.com/groovemap-music/design/blob/main/docs/adr/0011-catalog-identifiers-and-manufacturing-credits.md)).
 The block is persisted verbatim inside `data`, and its alias-bearing identifiers also
-become `provider_aliases` rows on the release's `gm_item_id`, so a lookup by a printed
-barcode or catalogue number resolves to the same catalog item as the Discogs release id.
+become `provider_aliases` rows on a release's `gm_item_id`, so a lookup by a printed
+barcode or catalogue number resolves to a catalog item. When several releases print one
+value, it resolves to only one of them: see [Shared identifiers](#shared-identifiers).
 
 The minting rule:
 
@@ -194,12 +195,40 @@ The minting rule:
   loads.
 - `attach_aliases` never overwrites an alias that is already present: it returns the
   native id the existing alias points at. When that id differs from the release's own, two
-  items print one value; the batch counts the collision, logs it with the entity type and
-  the alias count, and commits. It is never raised, because failing the batch would strand
-  every other row over a duplicate barcode.
+  items print one value; the batch counts the conflict, logs it at debug, and commits. It is
+  never raised, because failing the batch would strand every other row over a duplicate
+  barcode. The import's totals are logged once, when it finishes
+  ([Identifier alias summary](operations.md#identifier-alias-summary)).
 - A block that does not match the promoted contract is rejected by the shared validator.
   That is a producer defect, and the `ValueError` it raises is classified as a
   deterministic failure, so the batch is dead-lettered rather than retried as an outage.
+
+### Shared identifiers
+
+Many releases print the same barcode, catalogue number or matrix. In the January 2027 import
+one batch had 316 conflicts among 931 aliases, and that is normal.
+
+An alias holds one native id. `database-schema` declares a unique index on
+`(provider, entity_kind, external_id)` for the rows that are still valid, and `attach_aliases`
+inserts with `ON CONFLICT DO NOTHING`. So **the first release committed with a value keeps it**:
+
+- Within a batch, the release that arrived first is the one offered. Between concurrent
+  batches, the first to commit wins. "First" is the order of writing, not the oldest pressing or
+  the best match, and a fresh database loaded from the same dump can end up with another owner.
+- Later imports change nothing. The owner keeps the value, and every other release that prints
+  it is counted as a conflict again in each import.
+- This loader never closes or moves an alias. A release that stops printing a value, or whose row
+  the stale-row purge deletes, still owns it.
+
+For a lookup by barcode this means:
+
+- It returns at most one catalog item: a release that printed the barcode, not necessarily the
+  one the user holds. Treat it as a candidate, not as proof that no other release matches.
+- The other releases are still loaded, and still resolve by their Discogs release id. Only the
+  alias is missing.
+- Every release keeps its whole `identifiers` block in `releases.data`, including the values
+  it does not own. A reader that needs all the releases with one barcode has to search there,
+  not in `provider_aliases`.
 
 ## Write and cleanup invariants
 

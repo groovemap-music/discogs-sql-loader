@@ -14,15 +14,18 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import pytest_asyncio
+from aio_pika.abc import AbstractIncomingMessage
 from common import WriteAdmission
 from common.identifiers import IdentifierValidationError
 from common.identity import AliasRef
 
+import tableinator.tableinator as service
 from tableinator.batch_writer import PostgreSQLBatchWriter
+from tableinator.identity import AliasClaim, AliasSummary, AliasTally
 from tableinator.record_persistence import PostgreSQLRecordPersistence
 from tests.conftest import native_id_for
 
@@ -150,6 +153,15 @@ def existing(rows: Sequence[tuple[Any, ...]], connection: Any) -> None:
     connection.cursor.return_value.fetchall.return_value = list(rows)
 
 
+def assert_conflict_logged_at_debug(logger: MagicMock) -> None:
+    """A conflict is the normal case, so it must reach no level a production log keeps."""
+    logger.info.assert_not_called()
+    logger.warning.assert_not_called()
+    logger.error.assert_not_called()
+    logged = [call.kwargs for call in logger.debug.call_args_list if "alias_conflicts" in call.kwargs]
+    assert logged == [{"data_type": "releases", "aliases": 3, "alias_conflicts": 1}]
+
+
 class TestBatchPath:
     @pytest.mark.asyncio
     async def test_every_alias_bearing_identifier_type_attaches_to_the_release_native_id(
@@ -259,8 +271,7 @@ class TestBatchPath:
         result = await writer.process_batch("releases", [Record("r1", release("r1", identifiers=contract_identifiers_block()))])
 
         assert result.unchanged_ids == set()
-        assert logger.warning.call_count == 1
-        assert logger.warning.call_args.kwargs == {"data_type": "releases", "aliases": 3, "alias_conflicts": 1}
+        assert_conflict_logged_at_debug(logger)
 
     @pytest.mark.asyncio
     async def test_two_releases_printing_one_value_attach_it_once(
@@ -334,7 +345,7 @@ class TestNonBatchPath:
         outcome = await persistence.persist_record("releases", "r1", release("r1", identifiers=contract_identifiers_block()))
 
         assert outcome == "processed"
-        assert logger.warning.call_args.kwargs == {"data_type": "releases", "aliases": 3, "alias_conflicts": 1}
+        assert_conflict_logged_at_debug(logger)
 
     @pytest.mark.asyncio
     async def test_persist_record_attaches_nothing_for_a_non_release_table(
@@ -347,3 +358,134 @@ class TestNonBatchPath:
 
         assert await persistence.persist_record("artists", "a1", {"id": "a1", "sha256": "hash-a1"}) == "processed"
         assert attach.calls == []
+
+
+INCUMBENT = uuid.UUID("11111111-2222-3333-4444-555555555555")
+
+
+class TestImportTally:
+    @pytest.mark.asyncio
+    async def test_both_write_paths_count_into_one_import(
+        self,
+        batch_writer: tuple[PostgreSQLBatchWriter, Any, MagicMock],
+        record_persistence: tuple[PostgreSQLRecordPersistence, Any, MagicMock],
+        attach: AttachRecorder,
+    ) -> None:
+        """Conflicts with a stored owner and between two releases of one batch both count."""
+        tally = AliasTally()
+        writer, persistence = batch_writer[0], record_persistence[0]
+        writer.alias_tally = persistence.alias_tally = tally
+        attach.returns = {BARCODE: INCUMBENT}
+        block = contract_identifiers_block()
+
+        await writer.process_batch(
+            "releases",
+            [
+                Record("r1", release("r1", identifiers=block), dump_version="20270101"),
+                Record("r2", release("r2", identifiers=block), dump_version="20270101"),
+                Record("r3", release("r3"), dump_version="20270101"),
+            ],
+        )
+        await persistence.persist_record("releases", "r4", release("r4", identifiers=block), dump_version="20270101")
+
+        # r1 loses the barcode, r2 loses all three, and r4 loses the barcode.
+        assert tally.finish("releases", "20270101") == AliasSummary(records=4, aliases=9, conflicts=5)
+
+    @pytest.mark.asyncio
+    async def test_a_write_that_rolls_back_is_not_counted(
+        self,
+        batch_writer: tuple[PostgreSQLBatchWriter, Any, MagicMock],
+        record_persistence: tuple[PostgreSQLRecordPersistence, Any, MagicMock],
+        attach: AttachRecorder,
+    ) -> None:
+        """A failure after the attach is retried, so counting it would count the records twice."""
+        tally = AliasTally()
+        writer, persistence = batch_writer[0], record_persistence[0]
+        writer.alias_tally = persistence.alias_tally = tally
+        data = release("r1", identifiers=contract_identifiers_block())
+
+        with patch("tableinator.batch_writer.write_document_graph", side_effect=RuntimeError("lost")), pytest.raises(RuntimeError, match="lost"):
+            await writer.process_batch("releases", [Record("r1", data)])
+        with (
+            patch("tableinator.record_persistence.write_document_graph", side_effect=RuntimeError("lost")),
+            pytest.raises(RuntimeError, match="lost"),
+        ):
+            await persistence.persist_record("releases", "r1", data)
+
+        assert len(attach.calls) == 2
+        assert tally.finish("releases", None) == AliasSummary()
+
+    def test_imports_are_counted_apart_and_forgotten_when_finished(self) -> None:
+        """A late record of another dump is not part of this import; an unversioned one is."""
+        tally = AliasTally()
+        claims = {version: AliasClaim(BARCODE, INCUMBENT, version) for version in ("20261201", "20270101", None)}
+        for version, claim in claims.items():
+            tally.add("releases", [version], [claim], [claim])
+
+        assert tally.finish("releases", "20270101") == AliasSummary(records=2, aliases=2, conflicts=2)
+        assert tally.finish("releases", "20270101") == AliasSummary()
+        assert tally.finish("releases", "20261201") == AliasSummary(records=1, aliases=1, conflicts=1)
+
+    def test_a_type_without_aliases_has_no_summary(self) -> None:
+        """Artists, labels and masters carry no identifiers, so they get no line."""
+        tally = AliasTally()
+        tally.add("artists", ["20270101"], [], [])
+
+        assert tally.finish("artists", "20270101") is None
+
+
+class TestImportSummaryLine:
+    @staticmethod
+    def marker() -> AsyncMock:
+        """Return an extraction_complete delivery for the January 2027 dump."""
+        message = AsyncMock(spec=AbstractIncomingMessage)
+        message.body = json.dumps(
+            {
+                "type": "extraction_complete",
+                "version": "20270101",
+                "started_at": "2027-01-01T00:00:00Z",
+                "record_counts": {"releases": 5, "artists": 5},
+            }
+        ).encode()
+        return message
+
+    @staticmethod
+    def summaries(logger: MagicMock) -> list[dict[str, Any]]:
+        """Return the fields of every alias summary line, whatever its level."""
+        return [call.kwargs for call in logger.info.call_args_list if "alias_conflicts" in call.kwargs]
+
+    @pytest.mark.asyncio
+    async def test_the_import_writes_one_line_when_its_marker_settles(self) -> None:
+        """The line carries the totals, and the producer's count shows what was missed."""
+        claim = AliasClaim(BARCODE, INCUMBENT, "20270101")
+        service.alias_tally.add("releases", ["20270101", "20270101"], [claim, claim], [claim])
+
+        with patch("tableinator.tableinator.logger") as logger:
+            await service.on_data_message(self.marker(), "releases")
+            await service.on_data_message(self.marker(), "artists")
+
+        assert self.summaries(logger) == [
+            {
+                "data_type": "releases",
+                "version": "20270101",
+                "aliases": 2,
+                "alias_conflicts": 1,
+                "records_counted": 2,
+                "records_extracted": 5,
+            }
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_marker_that_has_to_be_retried_keeps_the_counts(self) -> None:
+        """A failed purge requeues the marker, so the line waits for the delivery that settles."""
+        service.alias_tally.add("releases", ["20270101"], [AliasClaim(BARCODE, INCUMBENT, "20270101")], [])
+
+        with (
+            patch("tableinator.tableinator.logger") as logger,
+            patch("tableinator.tableinator.pause_for_terminal_retry", AsyncMock()),
+            patch("tableinator.tableinator._purge_for_extraction", AsyncMock(return_value=service._PurgeOutcome(False, "OperationalError", False))),
+        ):
+            await service.on_data_message(self.marker(), "releases")
+
+        assert self.summaries(logger) == []
+        assert service.alias_tally.finish("releases", "20270101") == AliasSummary(records=1, aliases=1, conflicts=0)

@@ -6,7 +6,7 @@ from psycopg import sql
 from psycopg.types.json import Jsonb
 
 from tableinator.graph_writer import purge_document_graph, write_document_graph
-from tableinator.identity import alias_ref, alias_targets, attach_alias_targets
+from tableinator.identity import AliasTally, alias_claims, alias_ref, attach_alias_targets
 from tableinator.record_version import DUMP_VERSION_COLUMN, SUPERSEDED, UNVERSIONED, accepts
 from tableinator.seen_list import (
     DEFAULT_MIN_FRACTION,
@@ -114,6 +114,7 @@ class PostgreSQLRecordPersistence:
         seen_mode: SeenMode = SeenMode.TOUCH,
         seen_min_fraction: float = DEFAULT_MIN_FRACTION,
         version_guard: bool = False,
+        alias_tally: AliasTally | None = None,
     ) -> None:
         self.connection_pool = connection_pool
         self.logger = logger
@@ -123,6 +124,7 @@ class PostgreSQLRecordPersistence:
         self.seen_min_fraction = seen_min_fraction
         # On only once `probe_dump_version_columns` has found the column on every entity table.
         self.version_guard = version_guard
+        self.alias_tally = alias_tally if alias_tally is not None else AliasTally()
 
     async def purge_stale_rows(
         self,
@@ -445,7 +447,8 @@ class PostgreSQLRecordPersistence:
                 # record at a time, after the upsert and on this connection, so the aliases and
                 # the row they point at commit together. A record whose hash did not change is
                 # attached too, because the upsert above cannot report whether its aliases exist.
-                await attach_alias_targets(conn, alias_targets(data_type, [(data, gm_item_id)]), self.logger, data_type)
+                claims = alias_claims(data_type, [(data, gm_item_id, dump_version)])
+                conflicts = await attach_alias_targets(conn, claims, self.logger, data_type)
 
                 # The graph vertices and edges this document asserts, on this same connection
                 # and therefore this same transaction. A document whose hash did not change
@@ -465,4 +468,6 @@ class PostgreSQLRecordPersistence:
                     data_id=data_id,
                 )
 
+        # Only after the commit: a record that rolls back is written again and would count twice.
+        self.alias_tally.add(data_type, [dump_version], claims, conflicts)
         return terminal_outcome

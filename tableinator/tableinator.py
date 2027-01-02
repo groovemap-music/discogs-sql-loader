@@ -73,6 +73,7 @@ from tableinator.extraction_latch import (
     record_purge_veto,
 )
 from tableinator.graph_counters import refresh_derived_relations
+from tableinator.identity import AliasTally
 from tableinator.media import media_for_release
 from tableinator.queue_names import (
     dead_letter_exchange_name as catalog_dead_letter_exchange_name,
@@ -308,6 +309,10 @@ version_guard: bool = False
 seen_min_fraction: float = DEFAULT_MIN_FRACTION
 # How often the keeper re-opens a list whose registry row a PostgreSQL reset took with it.
 seen_keeper_interval: float = DEFAULT_KEEPER_INTERVAL_S
+
+# What each import's releases claimed as identifier aliases, for the one summary line its
+# extraction_complete writes. In memory only, so a restart starts the counts again.
+alias_tally = AliasTally()
 
 # ── gm-discogs-sql-loader-2eg.3: the derived-relation refresh ────────────────
 # The counter, degree, and genre-aggregate relations are whole-catalog sums over the edge
@@ -1726,6 +1731,7 @@ def record_persistence() -> PostgreSQLRecordPersistence:
         seen_mode,
         seen_min_fraction,
         version_guard=version_guard,
+        alias_tally=alias_tally,
     )
 
 
@@ -2007,6 +2013,28 @@ async def _refresh_for_extraction(data: dict[str, Any], data_type: str, purge: _
     return _RefreshOutcome(True, None, False)
 
 
+def report_alias_summary(data_type: str, data: dict[str, Any]) -> None:
+    """Write the finished import's one line on identifier aliases, and forget its counts.
+
+    Called once the marker is acked, so a marker that is retried does not repeat the line. The
+    extractor's own record count goes beside this process's: a lower `records_counted` means
+    part of the import was not counted here, as after a restart in the middle of it.
+    """
+    version = data.get("version")
+    summary = alias_tally.finish(data_type, version if isinstance(version, str) else None)
+    if summary is None:
+        return
+    logger.info(
+        "🏷️ Identifier aliases for this import (a conflict is a value an earlier release already holds, which is normal)",
+        data_type=data_type,
+        version=version,
+        aliases=summary.aliases,
+        alias_conflicts=summary.conflicts,
+        records_counted=summary.records,
+        records_extracted=data.get("record_counts", {}).get(data_type),
+    )
+
+
 async def _settle_extraction_complete(
     message: AbstractIncomingMessage,
     data: dict[str, Any],
@@ -2037,6 +2065,7 @@ async def _settle_extraction_complete(
 
         await message.ack()
         clear_terminal_retry(data_type)
+        report_alias_summary(data_type, data)
         # Only now is this process's flag spent; the latch and the DLQ still hold. Cleared any earlier, a failed commit or ack
         # would redeliver this signal with the veto gone, and it would purge rows
         # whose records are still in the DLQ.
@@ -2721,7 +2750,7 @@ async def main() -> None:
             validate_stall_s(BATCH_STALL_S, BATCH_MAX_HOLD_S)
         except ValueError as e:
             raise StartupFailure(str(e)) from e
-        batch_processor = PostgreSQLBatchProcessor(connection_pool, batch_config(), write_admission, seen_mode, version_guard)
+        batch_processor = PostgreSQLBatchProcessor(connection_pool, batch_config(), write_admission, seen_mode, version_guard, alias_tally)
         logger.info(
             "🚀 Async batch processing enabled",
             batch_size=BATCH_SIZE,
