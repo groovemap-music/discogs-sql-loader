@@ -12,6 +12,7 @@ import tableinator.tableinator as service
 from tableinator import telemetry
 from tableinator.batch_processor import BatchConfig, PostgreSQLBatchObserver, PostgreSQLBatchProcessor, validate_stall_s
 from tableinator.batch_writer import BatchWriteResult
+from tests.hashes import content_hash
 
 
 def settle(observer: PostgreSQLBatchObserver, settlement: Settlement, outcome: str = "processed") -> None:
@@ -83,7 +84,7 @@ class TestLostDeliveriesDoNotStartAWait:
         processor._process_batch = AsyncMock(return_value=BatchWriteResult(set(), set(), set()))  # type: ignore[method-assign]
         good, dead = AsyncMock(), AsyncMock(side_effect=ConnectionResetError("channel closed"))
         for record_id, ack in (("1", good), ("2", dead), ("3", good)):
-            await processor.add_message("artists", {"id": record_id, "name": record_id, "sha256": record_id}, ack, AsyncMock())
+            await processor.add_message("artists", {"id": record_id, "name": record_id, "sha256": content_hash(record_id)}, ack, AsyncMock())
         assert await processor.flush_queue("artists")
 
         observer = processor._observer

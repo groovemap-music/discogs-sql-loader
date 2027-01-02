@@ -160,3 +160,70 @@ async def test_an_unversioned_refusal_is_held_by_the_dead_letter_not_by_memory()
     """The refused record is dead-lettered, so a new process still finds the veto in the DLQ depth."""
     with patch.object(service, "batch_processor", None), patch.object(service, "dead_letters_waiting", AsyncMock(return_value=1)):
         assert await service.purge_veto_reason("artists", SIGNAL) == "1 dead letters are waiting"
+
+
+# ── Refused terminal markers in the DLQ (gm-discogs-sql-loader-pgvf) ──────────────────────────────
+
+MARKER = b'{"type": "extraction_complete", "record_counts": "x"}'
+RECORD = b'{"id": "1", "type": "data"}'
+
+
+def _broker(bodies: list[bytes]) -> tuple[MagicMock, MagicMock]:
+    queue = MagicMock()
+    queue.get = AsyncMock(side_effect=[*(MagicMock(body=body) for body in bodies), None])
+    channel = MagicMock()
+    channel.declare_queue = AsyncMock(return_value=queue)
+    channel.close = AsyncMock()
+    connection = MagicMock()
+    connection.channel = AsyncMock(return_value=channel)
+    return connection, channel
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("bodies", "waiting", "expected"),
+    [
+        ([MARKER, b'{"type": "file_complete"}'], 2, True),
+        ([MARKER, RECORD], 2, False),
+        ([RECORD, MARKER], 2, False),
+        ([b"not json"], 1, False),
+        ([b"[1]"], 1, False),
+        # Someone else holds the third message, so nobody here knows what it is.
+        ([MARKER, MARKER], 3, False),
+        ([MARKER], service.MARKER_PEEK_LIMIT + 1, False),
+    ],
+    ids=["markers", "record-behind", "record-first", "unreadable", "not-an-object", "one-held-elsewhere", "too-many"],
+)
+async def test_only_a_queue_of_nothing_but_markers_is_cleared(bodies: list[bytes], waiting: int, expected: bool) -> None:
+    connection, channel = _broker(bodies)
+    with patch.object(service, "active_connection", connection):
+        assert await service.only_markers_waiting("artists", waiting) is expected
+    if connection.channel.await_count:
+        channel.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_more_markers_than_the_limit_keep_the_veto() -> None:
+    connection, _channel = _broker([MARKER] * (service.MARKER_PEEK_LIMIT + 1))
+    with patch.object(service, "active_connection", connection):
+        assert await service.only_markers_waiting("artists", 1) is False
+
+
+@pytest.mark.asyncio
+async def test_dead_letters_that_cannot_be_read_keep_the_veto() -> None:
+    connection, channel = _broker([])
+    channel.declare_queue.side_effect = OSError("down")
+    with patch.object(service, "active_connection", connection):
+        assert await service.only_markers_waiting("artists", 1) is False
+    with patch.object(service, "active_connection", None):
+        assert await service.only_markers_waiting("artists", 1) is False
+
+
+@pytest.mark.asyncio
+async def test_a_queue_of_markers_does_not_veto_the_purge() -> None:
+    with (
+        patch.object(service, "batch_processor", processor()),
+        patch.object(service, "dead_letters_waiting", AsyncMock(return_value=6)),
+        patch.object(service, "active_connection", _broker([MARKER] * 6)[0]),
+    ):
+        assert await service.purge_veto_reason("artists", SIGNAL) is None

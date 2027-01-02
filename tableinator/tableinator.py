@@ -82,6 +82,7 @@ from tableinator.queue_names import (
     dead_letter_queue_name as catalog_dead_letter_queue_name,
 )
 from tableinator.record_persistence import PostgreSQLRecordPersistence, purge_input_defect
+from tableinator.record_shape import INVALID_SHAPE, shape_defects
 from tableinator.record_version import (
     INVALID_DUMP_VERSION,
     UNVERSIONED,
@@ -100,6 +101,7 @@ from tableinator.seen_list import (
     probe_seen_lists,
     reopen_lost_lists,
 )
+from tableinator.write_watch import postgres_writes
 
 
 if TYPE_CHECKING:
@@ -501,6 +503,9 @@ def get_health_data() -> dict[str, Any]:
         "consumer_cancellation_failed": consumer_cancellation_failed,
         # Types whose oldest delivery has waited longer than the bound with nothing settling, in seconds.
         "stalled_batches": {data_type: round(age, 1) for data_type, age in stalled_batches.items()},
+        # Age of the longest write in flight. It never changes the status: large means a frozen PostgreSQL,
+        # a slow write, or one waiting for a lock. See tableinator.write_watch.
+        "postgres_oldest_write_seconds": round(postgres_writes.oldest_age(), 1),
         "active_consumers": list(consumer_tags.keys()),
         "completed_files": list(completed_files),
         # Expected waits, not faults: types whose consumer is cancelled until their terminal marker arrives.
@@ -546,6 +551,10 @@ RETRY_UNHEALTHY_THRESHOLD = max(1, int(os.environ.get("POSTGRES_HEALTH_RETRY_THR
 # Extractions in a row that may veto a type's purge before it is reported as an alert. Dumps are
 # a month apart, so one veto is a bad record to deal with and two mean stale rows are piling up.
 PURGE_VETO_ALERT_RUNS = 2
+
+# Most dead letters read to find out whether they are all terminal markers. An extraction sends two
+# markers per type, so a queue with more than this many holds something else worth looking at.
+MARKER_PEEK_LIMIT = 200
 
 # Fallback pool max when config is not yet loaded (matches TableinatorConfig default).
 _DEFAULT_POOL_MAX = 12
@@ -1654,12 +1663,64 @@ async def dead_letters_waiting(data_type: str) -> int | None:
                 await channel.close()
 
 
+def is_terminal_marker(body: bytes) -> bool:
+    """Whether a message body is a `file_complete` or `extraction_complete` marker.
+
+    A body that cannot be read may have been a record, so it is not a marker.
+    """
+    try:
+        data = loads(body)
+    except Exception:
+        return False
+    return isinstance(data, dict) and data.get("type") in ("file_complete", "extraction_complete")
+
+
+async def only_markers_waiting(data_type: str, waiting: int) -> bool:
+    """Return whether all `waiting` dead letters of one type are terminal markers.
+
+    A refused marker names no row, so nothing went unrefreshed because of it. The queue is read
+    without consuming it: each message is fetched unacknowledged up to the first one that is not a
+    marker, and then all of them are put back in their places. Anything unclear (a broker error, more
+    markers than `MARKER_PEEK_LIMIT`, a queue that ended early because someone else holds the
+    rest) is False, which keeps the veto.
+    """
+    connection = active_connection
+    if connection is None or waiting > MARKER_PEEK_LIMIT:
+        return False
+    channel = None
+    try:
+        # A channel of its own, because closing it is what puts every fetched message back.
+        channel = await connection.channel()
+        dlq = await channel.declare_queue(
+            name=catalog_dead_letter_queue_name(AMQP_CONSUMER_NAME, data_type),
+            passive=True,
+            robust=False,
+        )
+        markers = 0
+        while markers <= MARKER_PEEK_LIMIT:
+            message = await dlq.get(no_ack=False, fail=False)
+            if message is None:
+                return markers >= waiting
+            if not is_terminal_marker(message.body):
+                return False
+            markers += 1
+        return False
+    except Exception as error:
+        logger.warning("⚠️ Could not read the dead letters", data_type=data_type, error_type=type(error).__name__)
+        return False
+    finally:
+        if channel is not None:
+            with contextlib.suppress(Exception):
+                await channel.close()
+
+
 async def purge_veto_reason(data_type: str, data: dict[str, Any]) -> str | None:
     """Return why this type's purge must not run for this extraction, or None if it may.
 
     A dead-lettered record that is still in the dump never had its row refreshed, so a purge
     would delete a current record beyond the DLQ. Dead letters left unreplayed keep vetoing
-    until an operator replays or clears them: see docs/operations.md.
+    until an operator replays or clears them: see docs/operations.md. A refused terminal marker
+    is not a record, so a queue that holds only markers does not veto.
     """
     if batch_processor is not None and batch_processor.had_dlq_nacks(data_type):
         return "records were dead-lettered this run"
@@ -1667,7 +1728,13 @@ async def purge_veto_reason(data_type: str, data: dict[str, Any]) -> str | None:
     if waiting is None:
         return "the dead-letter queue could not be read"
     if waiting > 0:
-        return f"{waiting} dead letters are waiting"
+        if not await only_markers_waiting(data_type, waiting):
+            return f"{waiting} dead letters are waiting"
+        logger.info(
+            "🏁 Only refused terminal markers are in the dead-letter queue, so they do not hold up the stale row purge",
+            data_type=data_type,
+            markers=waiting,
+        )
     version = extraction_latch_key(data)
     if connection_pool is None or extraction_latch is None or version is None:
         return None
@@ -1689,7 +1756,8 @@ async def persist_purge_veto(data_type: str, data: dict[str, Any]) -> bool:
         if admission is None:
             raise DatabaseUnavailableError("Write admission not initialized")
         async with admission.slot():
-            await record_purge_veto(connection_pool, extraction_latch, version, data_type)
+            with postgres_writes.track(data_type):
+                await record_purge_veto(connection_pool, extraction_latch, version, data_type)
     except Exception as error:
         logger.error("❌ Could not record the purge veto — requeueing terminal signal", data_type=data_type, error_type=type(error).__name__)
         return False
@@ -1732,6 +1800,7 @@ def record_persistence() -> PostgreSQLRecordPersistence:
         seen_min_fraction,
         version_guard=version_guard,
         alias_tally=alias_tally,
+        completion_latch=extraction_latch,
     )
 
 
@@ -1900,7 +1969,8 @@ async def _commit_durable_signal(data: dict[str, Any], data_type: str) -> bool:
         if admission is None:
             raise DatabaseUnavailableError("Write admission not initialized")
         async with admission.slot():
-            durable = await record_durable_signal(connection_pool, data.get("version"), data_type, DATA_TYPES)
+            with postgres_writes.track(data_type):
+                durable = await record_durable_signal(connection_pool, data.get("version"), data_type, DATA_TYPES)
         logger.info(
             "✅ Derived-refresh signal durably committed before acknowledgement",
             version=durable.version,
@@ -2248,6 +2318,14 @@ async def _validate_record(
         )
         await message.nack(requeue=False)
         record_terminal("failed", INVALID_DUMP_VERSION)
+        return False
+    # Readers of the stored document iterate these lists, and the graph writer would derive nothing
+    # from one it cannot read, without a word (tableinator.record_shape).
+    defects = shape_defects(data)
+    if defects:
+        logger.error("❌ Message has fields of the wrong shape", data_type=data_type, id=data["id"], fields=defects)
+        await message.nack(requeue=False)
+        record_terminal("failed", INVALID_SHAPE)
         return False
     return True
 
@@ -2750,7 +2828,9 @@ async def main() -> None:
             validate_stall_s(BATCH_STALL_S, BATCH_MAX_HOLD_S)
         except ValueError as e:
             raise StartupFailure(str(e)) from e
-        batch_processor = PostgreSQLBatchProcessor(connection_pool, batch_config(), write_admission, seen_mode, version_guard, alias_tally)
+        batch_processor = PostgreSQLBatchProcessor(
+            connection_pool, batch_config(), write_admission, seen_mode, version_guard, alias_tally, extraction_latch
+        )
         logger.info(
             "🚀 Async batch processing enabled",
             batch_size=BATCH_SIZE,
@@ -2905,6 +2985,7 @@ async def main() -> None:
             batch_flush_task = asyncio.create_task(batch_processor.periodic_flush())
             batch_stall_task = asyncio.create_task(batch_stall_reporter())
             logger.info("🔄 Started batch processor periodic flush task")
+        write_watch_task = asyncio.create_task(postgres_writes.run())
         seen_keeper_task = asyncio.create_task(seen_list_keeper()) if seen_mode.appends else None
 
         try:
@@ -2949,6 +3030,7 @@ async def main() -> None:
                 await stop_task_within(batch_stall_task, shutdown_deadline, "stall reporter")
             if seen_keeper_task:
                 await stop_task_within(seen_keeper_task, shutdown_deadline, "seen list keeper")
+            await stop_task_within(write_watch_task, shutdown_deadline, "write watch")
             if batch_processor:
                 batch_processor.shutdown()
                 try:

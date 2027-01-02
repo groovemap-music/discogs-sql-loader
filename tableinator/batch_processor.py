@@ -29,12 +29,15 @@ from tableinator import telemetry
 from tableinator.batch_writer import BatchWriteResult, PostgreSQLBatchWriter
 from tableinator.identity import AliasTally
 from tableinator.media import media_for_release
+from tableinator.record_shape import INVALID_SHAPE, shape_defects
 from tableinator.record_version import INVALID_DUMP_VERSION, SUPERSEDED, UNVERSIONED, has_invalid_dump_version, take_dump_version
 from tableinator.seen_list import SeenMode
 
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+
+    from tableinator.extraction_latch import LatchRelation
 
 
 logger = structlog.get_logger(__name__)
@@ -520,12 +523,14 @@ class PostgreSQLBatchProcessor:
         seen_mode: SeenMode = SeenMode.TOUCH,
         version_guard: bool = False,
         alias_tally: AliasTally | None = None,
+        completion_latch: LatchRelation | None = None,
     ) -> None:
         self.connection_pool = connection_pool
         self.admission = admission
         self.seen_mode = seen_mode
         self.version_guard = version_guard
         self.alias_tally = alias_tally if alias_tally is not None else AliasTally()
+        self.completion_latch = completion_latch
         self.config = config or BatchConfig()
         env_batch_size = os.environ.get("POSTGRES_BATCH_SIZE")
         if env_batch_size:
@@ -616,6 +621,10 @@ class PostgreSQLBatchProcessor:
                 dump_version_type=type(data["dump_version"]).__name__,
             )
             return await reject(INVALID_DUMP_VERSION)
+        defects = shape_defects(data)
+        if defects:
+            logger.error("❌ Message has fields of the wrong shape", data_type=data_type, id=data_id, fields=defects)
+            return await reject(INVALID_SHAPE)
         # An envelope field, never stored in `data` (tableinator.record_version).
         dump_version = take_dump_version(data)
         try:
@@ -656,7 +665,14 @@ class PostgreSQLBatchProcessor:
 
     async def _process_batch(self, data_type: str, messages: list[PendingMessage]) -> BatchWriteResult:
         writer = PostgreSQLBatchWriter(
-            self.connection_pool, logger, media_for_release, self.admission, self.seen_mode, self.version_guard, self.alias_tally
+            self.connection_pool,
+            logger,
+            media_for_release,
+            self.admission,
+            self.seen_mode,
+            self.version_guard,
+            self.alias_tally,
+            self.completion_latch,
         )
         return await writer.process_batch(data_type, messages)
 

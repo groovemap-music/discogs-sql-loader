@@ -27,6 +27,7 @@ from tableinator.graph_derivation import EDGE_COLUMNS, VERTEX_COLUMNS
 from tableinator.graph_writer import write_document_graph
 from tableinator.media import media_for_release
 from tableinator.record_persistence import PostgreSQLRecordPersistence
+from tests.hashes import content_hash
 
 
 if TYPE_CHECKING:
@@ -591,7 +592,7 @@ async def test_two_writers_meeting_shared_vertices_in_opposite_orders_do_not_dea
 
 _POISON = {
     "a NUL the payload column refuses": {"notes": "before\u0000after"},
-    "a NUL in a text column bound in binary": {"sha256": "before\u0000after"},
+    "a NUL in a text column bound in binary": {"id": "before\u0000after"},
     "a quantity beyond the bigint a graph column holds": {"media": {"items": [{"medium": "vinyl_12", "family": "vinyl", "qty": 10**30}]}},
 }
 
@@ -613,7 +614,7 @@ async def test_a_real_poison_record_is_isolated_to_itself(graph_connection: psyc
 
     for index in range(size):
         data_id = f"gw-p{index}"
-        record = {"id": data_id, "sha256": f"{data_id}-v1", "genres": ["Rock"]}
+        record = {"id": data_id, "sha256": content_hash(data_id), "genres": ["Rock"]}
         if data_id == poison_id:
             record |= _POISON[fault]
         await processor.add_message("releases", record, acks[index], nacks[index])

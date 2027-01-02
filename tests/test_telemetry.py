@@ -21,6 +21,7 @@ from common.runtime_metrics import SECONDS_DURATION_BUCKETS
 from tableinator import telemetry
 from tableinator.batch_processor import BROKER_CONSUMER_TIMEOUT_S, BatchConfig, PostgreSQLBatchProcessor
 from tableinator.tableinator import on_data_message
+from tests.hashes import content_hash
 
 
 if TYPE_CHECKING:
@@ -255,11 +256,11 @@ class TestBatchProcessorTelemetry:
     async def test_successful_flush_records_processed_skipped_and_batch_metrics(self, metrics_collector: MetricsCollector) -> None:
         # data_id "1" already has the same hash on record (unchanged -> skipped);
         # "2" has a different hash on record (changed -> processed).
-        pool = self._connection_pool([("1", "abc", False), ("2", "old-hash", False)])
+        pool = self._connection_pool([("1", content_hash("abc"), False), ("2", "old-hash", False)])
         processor = PostgreSQLBatchProcessor(pool, BatchConfig(batch_size=10), WriteAdmission(1))
 
-        await processor.add_message("artists", {"id": "1", "sha256": "abc"}, AsyncMock(), AsyncMock())
-        await processor.add_message("artists", {"id": "2", "sha256": "new-hash"}, AsyncMock(), AsyncMock())
+        await processor.add_message("artists", {"id": "1", "sha256": content_hash("abc")}, AsyncMock(), AsyncMock())
+        await processor.add_message("artists", {"id": "2", "sha256": content_hash("new-hash")}, AsyncMock(), AsyncMock())
 
         with patch("tableinator.batch_processor.logger"):
             await processor.flush_queue("artists")
@@ -281,12 +282,12 @@ class TestBatchProcessorTelemetry:
         """A hash-unchanged `releases` row whose NULL `media` this flush filled is
         recorded as `media_backfilled`, not folded into `skipped` (ADR 0007). Both rows
         match on hash; only "1" still has a NULL media column."""
-        pool = self._connection_pool([("1", "abc", True, False), ("2", "def", False, False)])
+        pool = self._connection_pool([("1", content_hash("abc"), True, False), ("2", content_hash("def"), False, False)])
         processor = PostgreSQLBatchProcessor(pool, BatchConfig(batch_size=10), WriteAdmission(1))
 
         release = {"id": "1", "formats": [{"name": "Vinyl", "qty": "1"}]}
-        await processor.add_message("releases", dict(release, sha256="abc"), AsyncMock(), AsyncMock())
-        await processor.add_message("releases", dict(release, id="2", sha256="def"), AsyncMock(), AsyncMock())
+        await processor.add_message("releases", dict(release, sha256=content_hash("abc")), AsyncMock(), AsyncMock())
+        await processor.add_message("releases", dict(release, id="2", sha256=content_hash("def")), AsyncMock(), AsyncMock())
 
         with patch("tableinator.batch_processor.logger"):
             await processor.flush_queue("releases")
@@ -300,7 +301,7 @@ class TestBatchProcessorTelemetry:
         processor = PostgreSQLBatchProcessor(MagicMock(), config=config)
         processor._process_batch = AsyncMock(side_effect=ValueError("invalid jsonb"))  # type: ignore[method-assign]
 
-        await processor.add_message("artists", {"id": "1", "sha256": "abc"}, AsyncMock(), AsyncMock())
+        await processor.add_message("artists", {"id": "1", "sha256": content_hash("abc")}, AsyncMock(), AsyncMock())
 
         with patch("tableinator.batch_processor.logger"):
             await processor.flush_queue("artists")
@@ -325,7 +326,7 @@ class TestBatchProcessorTelemetry:
         processor._process_batch = AsyncMock(side_effect=DatabaseUnavailableError("db down"))  # type: ignore[method-assign]
 
         with patch("tableinator.batch_processor.logger"):
-            await processor.add_message("artists", {"id": "1", "sha256": "abc"}, AsyncMock(), AsyncMock())
+            await processor.add_message("artists", {"id": "1", "sha256": content_hash("abc")}, AsyncMock(), AsyncMock())
 
         assert metrics_collector.metrics().get(telemetry.PIPELINE_MESSAGES) is None
         assert metrics_collector.metrics().get(telemetry.PIPELINE_BATCH_FLUSH_DURATION) is None

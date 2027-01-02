@@ -1,0 +1,2 @@
+{"dump_version":"20000101","id":"contract-discogs-labels","name":"Contract Label","sha256":"76f52004afbf1a47e6412ccc33f17a9cdaece13147b5c4bdb4b43d045a255128","type":"data"}
+{"data_type":"labels","file":"discogs_20000101_labels.xml.gz","skipped_lines":0,"timestamp":"2000-01-01T00:00:00Z","total_processed":1,"type":"file_complete"}

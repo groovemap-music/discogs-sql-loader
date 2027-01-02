@@ -98,7 +98,9 @@ async def test_new_extraction_record_resets_completion_and_old_timer() -> None:
     queue = AsyncMock()
     batch = AsyncMock()
     batch.add_message.return_value = True
-    message = AsyncMock(body=b'{"id":"7","name":"Next extraction artist","sha256":"h"}')
+    message = AsyncMock(
+        body=b'{"id":"7","name":"Next extraction artist","sha256":"aaa9402664f1a41f40ebbc52c9993eb66aeb366602958fdfaa283b71e64db123"}'
+    )
     with (
         patch.object(service, "CONSUMER_CANCEL_DELAY", 0.05),
         patch.object(service, "BATCH_MODE", True),
@@ -129,7 +131,9 @@ async def test_new_record_interrupting_cancel_requires_broker_recovery() -> None
     service.completed_files.add("artists")
     queue = MagicMock(cancel=AsyncMock(side_effect=cancel))
     batch = AsyncMock()
-    message = AsyncMock(body=b'{"id":"8","name":"Next extraction artist","sha256":"h"}')
+    message = AsyncMock(
+        body=b'{"id":"8","name":"Next extraction artist","sha256":"aaa9402664f1a41f40ebbc52c9993eb66aeb366602958fdfaa283b71e64db123"}'
+    )
     with (
         patch.object(service, "CONSUMER_CANCEL_DELAY", 0),
         patch.object(service, "BATCH_MODE", True),

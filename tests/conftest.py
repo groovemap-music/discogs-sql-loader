@@ -17,6 +17,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from psycopg import AsyncConnection, AsyncCursor, AsyncTransaction
 
 from tableinator import telemetry as tableinator_telemetry
+from tests.hashes import content_hash
 
 
 class _TestWriteAdmission:
@@ -150,7 +151,7 @@ def sample_artist_data() -> dict[str, Any]:
     return {
         "id": "123456",
         "name": "Test Artist",
-        "sha256": "abc123def456",
+        "sha256": content_hash("abc123def456"),
         "members": [{"id": "234567", "name": "Member 1"}, {"id": "345678", "name": "Member 2"}],
         "aliases": [{"id": "456789", "name": "Alias 1"}],
     }

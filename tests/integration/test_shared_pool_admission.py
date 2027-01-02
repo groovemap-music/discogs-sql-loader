@@ -20,6 +20,7 @@ from psycopg import sql
 
 import tableinator.durable_refresh as durable
 import tableinator.tableinator as service
+from tests.hashes import content_hash
 
 
 pytestmark = pytest.mark.integration
@@ -154,7 +155,7 @@ async def test_real_consumers_bound_writes_and_recover_cancelled_delivery() -> N
             for index in range(4):
                 for entity in service.DATA_TYPES:
                     data_id = str(uuid.uuid4())
-                    body = dumps({"id": data_id, "name": "admission control", "sha256": f"{suffix}-{index}-{entity}"})
+                    body = dumps({"id": data_id, "name": "admission control", "sha256": content_hash(f"{suffix}-{index}-{entity}")})
                     await channel.default_exchange.publish(aio_pika.Message(body=body), routing_key=queues[entity].name)
 
             deadline = time.monotonic() + 30
@@ -178,7 +179,7 @@ async def test_real_consumers_bound_writes_and_recover_cancelled_delivery() -> N
                 await service.on_data_message(message, "artists")
 
             first_consumer_tag = await artist_queue.consume(cancel_first)
-            recovery_payload = dumps({"id": recovery_id, "name": "recovery", "sha256": f"{suffix}-recovery"})
+            recovery_payload = dumps({"id": recovery_id, "name": "recovery", "sha256": content_hash(f"{suffix}-recovery")})
             await channel.default_exchange.publish(aio_pika.Message(body=recovery_payload), routing_key=artist_queue.name)
             await asyncio.wait_for(recovery_started.wait(), timeout=5)
             assert first_delivery_tasks

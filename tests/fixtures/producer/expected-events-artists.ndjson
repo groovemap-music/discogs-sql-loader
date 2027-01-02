@@ -1,0 +1,2 @@
+{"dump_version":"20000101","id":"contract-discogs-artists","name":"Contract Artist","sha256":"acd42ea9ddd37ccd953651d02216299f17169ab3af7d4767a7d047c5ec7fbef5","type":"data"}
+{"data_type":"artists","file":"discogs_20000101_artists.xml.gz","skipped_lines":0,"timestamp":"2000-01-01T00:00:00Z","total_processed":1,"type":"file_complete"}

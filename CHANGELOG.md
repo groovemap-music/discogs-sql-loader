@@ -11,8 +11,22 @@ A normal import no longer fills the log with `Identifier aliases already pointed
 
 `alias_conflicts` in the new line is not comparable with the old per-batch figure: it also counts two releases of one batch that print the same value, which the old figure left out. The counts are kept in memory, so after a restart in the middle of an import the line covers only what was written since. `records_counted` is then lower than `records_extracted`. See [Identifier alias summary](docs/operations.md#identifier-alias-summary).
 
+Four behaviours around old, malformed and stuck records change. There is no new setting and no schema change.
+
+An old record can no longer bring back a row that a newer import purged. A record whose `dump_version` is older than the newest import that completed for its type is acknowledged as `superseded` and writes nothing, even when its row is gone. Before this, replaying such a dead letter created a ghost row that stayed until the next purge. The loader reads the completed import from `loader_extraction_latch`, so the rule also holds after a restart, and a first import into an empty database is not affected. One thing to know: loading an older dump on purpose into a database that has completed a newer one writes nothing, even after emptying the tables. Use a fresh database for that.
+
+A refused `extraction_complete` or `file_complete` marker in a dead-letter queue no longer stops that type's stale-row purge. A dead-lettered record still does. The loader reads the waiting messages and puts them back, so the broker then flags them as redelivered. After upgrading, a type whose queue holds only markers purges at its next import.
+
+A PostgreSQL write in flight for 30 s now logs `A PostgreSQL write is still in flight` at warning, once, and another line when it ends. `/health` has the new field `postgres_oldest_write_seconds`. The health status does not change because of it. See [A write that does not finish](docs/operations.md#a-write-that-does-not-finish).
+
+A record whose `artists`, `labels`, `genres` or `styles` is present but is not a list, `null` included, or whose `sha256` is not 64 hex characters, is now dead-lettered as `invalid_shape`. Before this it was stored. A missing list is still valid. `discogs-ingestion` leaves an empty list out and never writes `null`, so none of its records are affected. A dead letter of this kind holds up its type's purge like any other, so look at the producer if one appears. Rows already stored with a wrong shape are not touched.
+
 ### Fix
 
+- **ordering**: refuse a record older than the newest completed extraction, so a replay cannot recreate a purged row
+- **purge**: leave refused terminal markers out of the dead-letter veto
+- **health**: warn about a PostgreSQL write that does not finish and show its age
+- **validation**: dead-letter records whose lists or content hash have the wrong shape
 - **identity**: log expected identifier alias conflicts at debug and summarise them once per import
 
 ## v0.8.2 (2027-01-01)

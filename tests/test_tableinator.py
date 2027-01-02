@@ -29,6 +29,7 @@ from tableinator.tableinator import (
     signal_handler,
     writer_admission_capacity,
 )
+from tests.hashes import content_hash
 
 
 # SimpleConnectionPool tests removed as we now use AsyncPostgreSQLPool
@@ -252,7 +253,7 @@ class TestOnDataMessage:
         messages = []
         for index in range(8):
             message = AsyncMock(spec=AbstractIncomingMessage)
-            message.body = json.dumps({"id": str(index + 1), "name": "Artist", "sha256": f"hash-{index}"}).encode()
+            message.body = json.dumps({"id": str(index + 1), "name": "Artist", "sha256": content_hash(f"hash-{index}")}).encode()
             messages.append((message, ("artists", "labels", "masters", "releases")[index % 4]))
 
         with (
@@ -299,7 +300,7 @@ class TestOnDataMessage:
 
         def message(data_id: str) -> AsyncMock:
             result = AsyncMock(spec=AbstractIncomingMessage)
-            result.body = json.dumps({"id": data_id, "name": "Artist", "sha256": f"hash-{data_id}"}).encode()
+            result.body = json.dumps({"id": data_id, "name": "Artist", "sha256": content_hash(f"hash-{data_id}")}).encode()
             return result
 
         first, cancelled_waiter, failed, recovered = (message(str(index)) for index in range(1, 5))
@@ -579,7 +580,7 @@ class TestOnDataMessage:
         import tableinator.tableinator as service
 
         message = AsyncMock(spec=AbstractIncomingMessage)
-        message.body = json.dumps({"id": "late", "name": "Artist", "sha256": "hash"}).encode()
+        message.body = json.dumps({"id": "late", "name": "Artist", "sha256": content_hash("hash")}).encode()
         pool = MagicMock()
         with (
             patch.object(service, "connection_pool", pool),
@@ -688,7 +689,7 @@ class TestOnDataMessage:
         import tableinator.tableinator as t
 
         mock_message = AsyncMock(spec=AbstractIncomingMessage)
-        mock_message.body = json.dumps({"id": "1", "sha256": "h"}).encode()
+        mock_message.body = json.dumps({"id": "1", "sha256": content_hash("h")}).encode()
 
         captured: dict[str, Any] = {}
 
@@ -1801,7 +1802,7 @@ class TestOnDataMessageExtended:
         tableinator.tableinator.connection_pool = None
 
         mock_message = AsyncMock(spec=AbstractIncomingMessage)
-        valid_data = {"id": "123", "name": "Test Artist", "sha256": "h"}
+        valid_data = {"id": "123", "name": "Test Artist", "sha256": content_hash("h")}
         mock_message.body = json.dumps(valid_data).encode()
         mock_message.routing_key = "artists"
 
@@ -2582,7 +2583,7 @@ class TestOnDataMessageProgressLogging:
         import tableinator.tableinator
 
         mock_message = AsyncMock(spec=AbstractIncomingMessage)
-        mock_message.body = json.dumps({"id": "123", "name": "Test Artist", "sha256": "abc123"}).encode()
+        mock_message.body = json.dumps({"id": "123", "name": "Test Artist", "sha256": content_hash("abc123")}).encode()
         mock_message.routing_key = "artists"  # Set routing_key for data_type
 
         mock_connection = MagicMock()
@@ -2634,7 +2635,7 @@ class TestOnDataMessageBatchMode:
         tableinator.tableinator.batch_processor = mock_batch_processor
 
         mock_message = AsyncMock(spec=AbstractIncomingMessage)
-        mock_message.body = json.dumps({"id": "123", "name": "Test", "sha256": "abc"}).encode()
+        mock_message.body = json.dumps({"id": "123", "name": "Test", "sha256": content_hash("abc")}).encode()
         mock_message.routing_key = "artists"
 
         tableinator.tableinator.message_counts = {"artists": 0}
@@ -2848,7 +2849,7 @@ class TestOnDataMessageReleaseMedia:
         data: dict[str, Any] = {
             "id": "123456",
             "title": "Abbey Road",
-            "sha256": "abc123def456",
+            "sha256": content_hash("abc123def456"),
             "formats": [{"name": "Vinyl", "qty": "1", "descriptions": {"description": "LP"}}],
         }
         data.update(overrides)
@@ -3958,7 +3959,7 @@ class TestOnDataMessageNoRecordName:
         tableinator.tableinator.connection_pool = None  # Will cause nack after logging
 
         mock_message = AsyncMock(spec=AbstractIncomingMessage)
-        mock_message.body = json.dumps({"id": "test-id", "sha256": "abc123", "data": {}}).encode()
+        mock_message.body = json.dumps({"id": "test-id", "sha256": content_hash("abc123"), "data": {}}).encode()
         mock_message.routing_key = "unknown_type"  # Doesn't match any known data type
         mock_message.nack = AsyncMock()
 

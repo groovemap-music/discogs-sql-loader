@@ -14,6 +14,7 @@ from aio_pika.abc import AbstractIncomingMessage
 from common import DatabaseUnavailableError, DeliveryResult, Settlement
 
 import tableinator.tableinator as service
+from tests.hashes import content_hash
 
 
 if TYPE_CHECKING:
@@ -57,18 +58,18 @@ def _isolate(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.parametrize(
     ("data", "error_type"),
     [
-        ({"sha256": "abc"}, "missing_id"),
-        ({"id": "", "sha256": "abc"}, "missing_id"),
-        ({"id": 7, "sha256": "abc"}, "invalid_id"),
+        ({"sha256": content_hash("abc")}, "missing_id"),
+        ({"id": "", "sha256": content_hash("abc")}, "missing_id"),
+        ({"id": 7, "sha256": content_hash("abc")}, "invalid_id"),
         ({"id": "7"}, "missing_hash"),
         ({"id": "7", "sha256": ""}, "missing_hash"),
         ({"id": "7", "sha256": 5}, "missing_hash"),
-        ({"id": "7", "sha256": "abc", "dump_version": 20261201}, "invalid_dump_version"),
-        ({"id": "7", "sha256": "abc", "dump_version": "2026-12-01"}, "invalid_dump_version"),
-        ({"id": "7", "sha256": "abc", "dump_version": None}, "invalid_dump_version"),
-        ({"id": "7", "sha256": "abc", "dump_version": "bench"}, "invalid_dump_version"),
-        ({"id": "7", "sha256": "abc", "dump_version": "\uff12\uff10\uff12\uff16\uff11\uff12\uff10\uff11"}, "invalid_dump_version"),
-        ({"id": "7", "sha256": "abc", "dump_version": "\u0662\u0660\u0662\u0666\u0661\u0662\u0660\u0661"}, "invalid_dump_version"),
+        ({"id": "7", "sha256": content_hash("abc"), "dump_version": 20261201}, "invalid_dump_version"),
+        ({"id": "7", "sha256": content_hash("abc"), "dump_version": "2026-12-01"}, "invalid_dump_version"),
+        ({"id": "7", "sha256": content_hash("abc"), "dump_version": None}, "invalid_dump_version"),
+        ({"id": "7", "sha256": content_hash("abc"), "dump_version": "bench"}, "invalid_dump_version"),
+        ({"id": "7", "sha256": content_hash("abc"), "dump_version": "\uff12\uff10\uff12\uff16\uff11\uff12\uff10\uff11"}, "invalid_dump_version"),
+        ({"id": "7", "sha256": content_hash("abc"), "dump_version": "\u0662\u0660\u0662\u0666\u0661\u0662\u0660\u0661"}, "invalid_dump_version"),
     ],
 )
 async def test_validate_record_dead_letters_an_unusable_record(data: dict[str, Any], error_type: str, terminal: MagicMock) -> None:
@@ -85,8 +86,8 @@ async def test_validate_record_dead_letters_an_unusable_record(data: dict[str, A
 async def test_validate_record_lets_a_good_record_through_unsettled(terminal: MagicMock) -> None:
     message = _message()
 
-    assert await service._validate_record(message, {"id": "7", "sha256": "abc"}, "labels", terminal) is True
-    assert await service._validate_record(message, {"id": "7", "sha256": "abc", "dump_version": "20261201"}, "labels", terminal) is True
+    assert await service._validate_record(message, {"id": "7", "sha256": content_hash("abc")}, "labels", terminal) is True
+    assert await service._validate_record(message, {"id": "7", "sha256": content_hash("abc"), "dump_version": "20261201"}, "labels", terminal) is True
 
     message.nack.assert_not_awaited()
     message.ack.assert_not_awaited()
@@ -121,7 +122,9 @@ async def test_hand_off_to_batch_counts_only_accepted_messages(accepted: bool) -
 
 
 def test_prepare_record_takes_the_envelope_version_out_of_the_record() -> None:
-    data_id, dump_version, data = service._prepare_record({"id": "7", "name": "A", "sha256": "abc", "dump_version": "20261201"}, "labels")
+    data_id, dump_version, data = service._prepare_record(
+        {"id": "7", "name": "A", "sha256": content_hash("abc"), "dump_version": "20261201"}, "labels"
+    )
 
     assert data_id == "7"
     assert dump_version == "20261201"
