@@ -82,6 +82,8 @@ from typing import Any, Final
 
 from psycopg import sql
 
+from tableinator.record_version import is_dump_version
+
 
 __all__ = [
     "LATCH_RELATION",
@@ -92,6 +94,7 @@ __all__ = [
     "consecutive_purge_vetoes",
     "extraction_latch_key",
     "mark_extraction_refreshed",
+    "newest_completed_version",
     "probe_latch_relation",
     "purge_was_vetoed",
     "record_extraction_signal",
@@ -263,6 +266,24 @@ class LatchRelation:
         """Return every extraction's vetoes and signals for this loader, newest first."""
         return sql.SQL("SELECT purge_vetoed, signals FROM {relation} WHERE {loader} = {value} ORDER BY version DESC").format(
             relation=self._relation(), loader=sql.Identifier(LOADER_COLUMN), value=sql.Placeholder(LOADER_COLUMN)
+        )
+
+    def completed_statement(self) -> sql.Composed:
+        """Return the statement listing the extractions that signalled one type complete, newest first.
+
+        Only `YYYYMMDD` versions order the dumps, so a key from the historical `started_at`
+        fallback is passed over. Compared as bytes, as `tableinator.record_version` compares them.
+        A version later than tomorrow names no dump that can exist yet, so it is passed over too:
+        one such marker would otherwise have every later record refused.
+        """
+        return sql.SQL(
+            "SELECT version FROM {relation} WHERE {loader} = {value} AND {data_type} = ANY(signals) AND version ~ '^[0-9]{{8}}$' "
+            "AND version <= to_char(NOW() + INTERVAL '1 day', 'YYYYMMDD') COLLATE \"C\" ORDER BY version COLLATE \"C\" DESC"
+        ).format(
+            relation=self._relation(),
+            loader=sql.Identifier(LOADER_COLUMN),
+            value=sql.Placeholder(LOADER_COLUMN),
+            data_type=sql.Placeholder("data_type"),
         )
 
     def stamp_statement(self) -> sql.Composed:
@@ -437,6 +458,20 @@ async def purge_was_vetoed(connection_pool: Any, latch: LatchRelation, version: 
             await cursor.execute(latch.vetoed_statement(), latch.parameters(version, data_type))
             row = await cursor.fetchone()
     return bool(row and row[0])
+
+
+async def newest_completed_version(cursor: Any, latch: LatchRelation, data_type: str) -> str | None:
+    """Return the newest extraction whose `extraction_complete` settled for DATA_TYPE, or None.
+
+    On the caller's transaction. A purged row leaves no stored version to compare a late record
+    with; this is what remains. None until the type's first completed extraction, so a first
+    import is never held against anything.
+
+    The inline refresh path records whatever version a marker carried, so one that is not a real
+    date (`99999999`) is passed over here.
+    """
+    await cursor.execute(latch.completed_statement(), latch.parameters("", data_type))
+    return next((str(version) for (version,) in await cursor.fetchall() if is_dump_version(version)), None)
 
 
 async def consecutive_purge_vetoes(connection_pool: Any, latch: LatchRelation, data_type: str) -> int:

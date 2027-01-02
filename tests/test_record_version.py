@@ -20,6 +20,7 @@ from common.delivery import DeliveryResult, Settlement
 import tableinator.tableinator as service
 from tableinator.batch_processor import BatchConfig, PendingMessage, PostgreSQLBatchProcessor, PostgreSQLBatchSink
 from tableinator.batch_writer import BatchWriteResult, PostgreSQLBatchWriter, _newest
+from tableinator.extraction_latch import LatchRelation
 from tableinator.record_persistence import PostgreSQLRecordPersistence
 from tableinator.record_version import (
     SUPERSEDED,
@@ -30,6 +31,7 @@ from tableinator.record_version import (
     probe_dump_version_columns,
     take_dump_version,
 )
+from tests.hashes import content_hash
 
 
 OLD = "20261101"
@@ -455,7 +457,7 @@ class TestEnvelope:
             return BatchWriteResult(set(), set(), set(), frozenset({"1"}))
 
         processor._process_batch = capture  # type: ignore[method-assign]
-        assert await processor.add_message("artists", {"id": "1", "sha256": "h", "dump_version": OLD}, AsyncMock(), AsyncMock())
+        assert await processor.add_message("artists", {"id": "1", "sha256": content_hash("h"), "dump_version": OLD}, AsyncMock(), AsyncMock())
         assert seen[0].dump_version == OLD
         assert "dump_version" not in seen[0].data
 
@@ -470,7 +472,7 @@ class TestEnvelope:
         processor = PostgreSQLBatchProcessor(MagicMock(), BatchConfig(batch_size=1), version_guard=True)
         processor._process_batch = AsyncMock()  # type: ignore[method-assign]
         ack, nack = AsyncMock(), AsyncMock()
-        assert not await processor.add_message("artists", {"id": "1", "sha256": "h", "dump_version": value}, ack, nack)
+        assert not await processor.add_message("artists", {"id": "1", "sha256": content_hash("h"), "dump_version": value}, ack, nack)
         nack.assert_awaited_once()
         ack.assert_not_awaited()
         processor._process_batch.assert_not_awaited()
@@ -508,7 +510,7 @@ class TestEnvelope:
 
         monkeypatch.setattr(service.PostgreSQLRecordPersistence, "persist_record", persist)
         message = MagicMock()
-        message.body = json.dumps({"id": "2001", "sha256": "aaa", "name": "OLD", "dump_version": OLD}).encode()
+        message.body = json.dumps({"id": "2001", "sha256": content_hash("aaa"), "name": "OLD", "dump_version": OLD}).encode()
         message.headers = {}
         message.ack = AsyncMock()
         message.nack = AsyncMock()
@@ -517,3 +519,60 @@ class TestEnvelope:
         assert (data_type, data_id, dump_version) == ("artists", "2001", OLD)
         assert "dump_version" not in data
         message.ack.assert_awaited_once()
+
+
+class TestCompletedExtraction:
+    """A record older than the type's newest completed extraction writes nothing, row or no row."""
+
+    LATCH = LatchRelation("public", "loader_extraction_latch")
+
+    async def _batch(
+        self, pool: Any, connection: Any, records: list[Record], completed: str | None
+    ) -> tuple[BatchWriteResult, list[tuple[str, Any]]]:
+        cursor = connection.cursor.return_value
+        cursor.fetchall.side_effect = [[(completed,)] if completed else [], [], [(record.data_id,) for record in records]]
+        writer = PostgreSQLBatchWriter(
+            pool(connection), MagicMock(), lambda _data: {}, WriteAdmission(1), service.SeenMode.SHADOW, True, completion_latch=self.LATCH
+        )
+        with (
+            patch("tableinator.batch_writer.attach_alias_targets", new=AsyncMock()),
+            patch("tableinator.batch_writer.write_document_graph", new=AsyncMock()),
+        ):
+            return await writer.process_batch("artists", records), _calls(cursor)
+
+    @pytest.mark.asyncio
+    async def test_batch_an_old_record_without_a_row_is_superseded(self, mock_async_pool: Any, mock_postgres_connection: Any) -> None:
+        records = [Record("1", "a", OLD), Record("2", "b", NEW), Record("3", "c", None)]
+        result, calls = await self._batch(mock_async_pool, mock_postgres_connection, records, NEW)
+        assert result.superseded_ids == {"1"}
+        assert result.unversioned_ids == frozenset()
+        assert sorted(_upserts(calls)[0][1][1]) == ["2", "3"]
+        assert sorted(_appended(calls)) == ["2", "3"]
+
+    @pytest.mark.asyncio
+    async def test_batch_an_old_copy_beside_a_current_or_unversioned_one_leaves_that_one_to_be_written(
+        self, mock_async_pool: Any, mock_postgres_connection: Any
+    ) -> None:
+        for sibling in (NEW, None):
+            result, calls = await self._batch(mock_async_pool, mock_postgres_connection, [Record("1", "a", OLD), Record("1", "b", sibling)], NEW)
+            assert result.superseded_ids == frozenset()
+            assert _upserts(calls)[-1][1][0] == ["b"]
+
+    @pytest.mark.asyncio
+    async def test_batch_a_first_import_has_nothing_to_be_older_than(self, mock_async_pool: Any, mock_postgres_connection: Any) -> None:
+        result, calls = await self._batch(mock_async_pool, mock_postgres_connection, [Record("1", "a", OLD)], None)
+        assert result.superseded_ids == frozenset()
+        assert _upserts(calls)
+
+    @pytest.mark.asyncio
+    async def test_single_an_old_record_writes_nothing(self, mock_async_pool: Any, mock_postgres_connection: Any) -> None:
+        cursor = mock_postgres_connection.cursor.return_value
+        # The inline refresh path records a marker's version unchecked; one that is no date orders nothing.
+        cursor.fetchall.return_value = [("20269999",), (NEW,), ("20200101",)]
+        persistence = PostgreSQLRecordPersistence(
+            mock_async_pool(mock_postgres_connection), MagicMock(), 0.9, lambda _data: {}, version_guard=True, completion_latch=self.LATCH
+        )
+        assert await persistence.persist_record("artists", "1", {"id": "1", "sha256": "a"}, dump_version=OLD) == SUPERSEDED
+        ((statement, params),) = _calls(cursor)
+        assert "loader_extraction_latch" in statement
+        assert params["data_type"] == "artists"

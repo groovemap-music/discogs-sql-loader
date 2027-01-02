@@ -24,6 +24,7 @@ from psycopg import OperationalError
 
 import tableinator.tableinator as service
 from tableinator.batch_processor import BatchConfig, PostgreSQLBatchProcessor
+from tests.hashes import content_hash
 
 
 if TYPE_CHECKING:
@@ -62,7 +63,7 @@ class Loader:
 
     async def publish(self, count: int, *, start: int = 1) -> None:
         for number in range(start, start + count):
-            body = dumps({"id": str(number), "name": f"Artist {number}", "sha256": f"hash-{number}"})
+            body = dumps({"id": str(number), "name": f"Artist {number}", "sha256": content_hash(f"hash-{number}")})
             await self.publisher.default_exchange.publish(
                 aio_pika.Message(body, delivery_mode=aio_pika.DeliveryMode.PERSISTENT), routing_key=self.queue_name
             )

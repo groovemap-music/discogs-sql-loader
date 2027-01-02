@@ -131,6 +131,16 @@ that last changed it, and:
   rows, its aliases or its seen-list entry. Its delivery is acknowledged with the outcome
   `superseded` and the log line `Skipped records older than the stored row` (batch) or
   `Skipped a record older than the stored row` (single record).
+- A record older than the newest extraction that completed for its type writes nothing either, whether
+  or not it has a row. Without this, an old dead letter for a record the newer dump dropped would come
+  back as a ghost: the purge deleted the row, and its version with it. The write reads the completed
+  version from `loader_extraction_latch` (the newest real `YYYYMMDD` date, not
+  later than tomorrow, with the type in `signals`) in its own
+  transaction, so the rule survives a restart. Its outcome is `superseded` too, with the log line
+  `Skipped records older than the newest completed extraction` (batch) or `Skipped a record older
+  than the newest completed extraction` (single record). A first import is never refused, because the
+  type has no completed extraction yet. A record with no `dump_version` cannot be placed before or
+  after an extraction, so this rule does not apply to it: with no stored row it is written.
 - Both paths repeat the test in the upsert's `ON CONFLICT ... DO UPDATE ... WHERE`, so a row a
   concurrent write gave a newer version is never replaced, and the batch path writes nothing
   else for a record the upsert refused.

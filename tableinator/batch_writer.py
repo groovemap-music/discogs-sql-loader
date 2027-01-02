@@ -8,10 +8,12 @@ from common.identity import resolve_aliases
 from psycopg import sql
 from psycopg.types.json import Jsonb
 
+from tableinator.extraction_latch import newest_completed_version
 from tableinator.graph_writer import write_document_graph
 from tableinator.identity import AliasTally, alias_claims, alias_ref, attach_alias_targets
-from tableinator.record_version import DUMP_VERSION_COLUMN, accepts, is_superseded
+from tableinator.record_version import DUMP_VERSION_COLUMN, accepts, is_superseded, predates
 from tableinator.seen_list import SeenMode, append_seen
+from tableinator.write_watch import postgres_writes
 
 
 if TYPE_CHECKING:
@@ -19,6 +21,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
     from common import WriteAdmission
+
+    from tableinator.extraction_latch import LatchRelation
 
 
 def _upsert(data_type: str, *, versioned: bool = False) -> sql.Composed:
@@ -113,7 +117,7 @@ class BatchWriteResult(NamedTuple):
     unchanged_ids: set[str]
     media_backfilled_ids: set[str]
     identity_backfilled_ids: set[str]
-    # Older than the stored row, so nothing was written for them (`tableinator.record_version`).
+    # Older than the stored row or than the type's newest completed extraction, so nothing was written for them (`tableinator.record_version`).
     superseded_ids: frozenset[str] = frozenset()
     # The subset of `superseded_ids` for which a delivery with no `dump_version` at all was refused: not a
     # late replay, so it is dead-lettered (the dead letter vetoes the type's purge). Only that delivery:
@@ -133,6 +137,7 @@ class PostgreSQLBatchWriter:
         seen_mode: SeenMode = SeenMode.TOUCH,
         version_guard: bool = False,
         alias_tally: AliasTally | None = None,
+        completion_latch: LatchRelation | None = None,
     ) -> None:
         self.connection_pool = connection_pool
         self.logger = logger
@@ -142,6 +147,8 @@ class PostgreSQLBatchWriter:
         # On only once `probe_dump_version_columns` has found the column on every entity table.
         self.version_guard = version_guard
         self.alias_tally = alias_tally if alias_tally is not None else AliasTally()
+        # Where the guard reads the type's newest completed extraction; None when it is not declared.
+        self.completion_latch = completion_latch
 
     async def process_batch(
         self,
@@ -152,7 +159,8 @@ class PostgreSQLBatchWriter:
         if self.admission is None:
             raise DatabaseUnavailableError("Write admission not initialized")
         async with self.admission.slot():
-            return await self._process_batch(data_type, messages)
+            with postgres_writes.track(data_type):
+                return await self._process_batch(data_type, messages)
 
     async def _process_batch(
         self,
@@ -160,12 +168,20 @@ class PostgreSQLBatchWriter:
         messages: Sequence[BatchRecord],
     ) -> BatchWriteResult:
         """Run SQL while the caller holds the shared pool admission slot."""
-        latest = _newest(messages)
         guarded = self.version_guard
         async with self.connection_pool.connection() as conn:
             await conn.set_autocommit(False)
             async with conn.transaction(), conn.cursor() as cursor:
+                # A record older than the type's newest completed extraction writes nothing, even
+                # with no row to compare it with: the purge may have deleted that row
+                # (tableinator.record_version). Dropped before the newest delivery per id is
+                # chosen, so a current sibling is judged on its own.
+                completed: str | None = None
+                if guarded and self.completion_latch is not None:
+                    completed = await newest_completed_version(cursor, self.completion_latch, data_type)
+                latest = _newest([msg for msg in messages if not predates(msg.dump_version, completed)])
                 data_ids = [msg.data_id for msg in latest]
+                outdated_ids = {msg.data_id for msg in messages} - set(data_ids)
                 # The prior state of every row the batch names: its hash for the gate, whether its
                 # media and native identity still need a backfill, and, once the schema carries
                 # it, the dump that last changed it for the ordering guard.
@@ -188,9 +204,9 @@ class PostgreSQLBatchWriter:
                 # row writes nothing in this batch, not even the refresh or seen entry that would
                 # keep a row the newer dump dropped. The upsert below repeats the test, for a row
                 # a concurrent batch wrote after this read.
-                superseded_ids: set[str] = set()
+                superseded_ids: set[str] = set(outdated_ids)
                 if guarded:
-                    superseded_ids = {msg.data_id for msg in latest if is_superseded(msg.dump_version, stored_versions.get(msg.data_id))}
+                    superseded_ids |= {msg.data_id for msg in latest if is_superseded(msg.dump_version, stored_versions.get(msg.data_id))}
                 current = [msg for msg in latest if msg.data_id not in superseded_ids]
 
                 # Native identity (ADR 0009): one resolve for the whole batch, on this
@@ -317,12 +333,21 @@ class PostgreSQLBatchWriter:
                         unversioned=len(unversioned_ids),
                         sample=sorted(unversioned_ids)[:5],
                     )
-                if superseded_ids - unversioned_ids:
+                if outdated_ids:
+                    self.logger.info(
+                        "⏭️ Skipped records older than the newest completed extraction",
+                        data_type=data_type,
+                        completed_version=completed,
+                        superseded=len(outdated_ids),
+                        sample=sorted(outdated_ids)[:5],
+                    )
+                older_than_row = superseded_ids - unversioned_ids - outdated_ids
+                if older_than_row:
                     self.logger.info(
                         "⏭️ Skipped records older than the stored row",
                         data_type=data_type,
-                        superseded=len(superseded_ids - unversioned_ids),
-                        sample=sorted(superseded_ids - unversioned_ids)[:5],
+                        superseded=len(older_than_row),
+                        sample=sorted(older_than_row)[:5],
                     )
                 current = [msg for msg in current if msg.data_id not in superseded_ids]
 

@@ -45,7 +45,9 @@ async def test_failed_drain_requeues_marker_without_marking_complete() -> None:
 
 @pytest.mark.asyncio
 async def test_normal_record_continues_to_batch_processor() -> None:
-    message = AsyncMock(body=b'{"id":"456","name":"Label","sha256":"def456"}', routing_key="labels")
+    message = AsyncMock(
+        body=b'{"id":"456","name":"Label","sha256":"8f61ad5cfa0c471c8cbf810ea285cb1e5f9c2c5e5e5e4f58a3229667703e1587"}', routing_key="labels"
+    )
     processor = AsyncMock()
     with (
         patch.object(service, "shutdown_requested", False),

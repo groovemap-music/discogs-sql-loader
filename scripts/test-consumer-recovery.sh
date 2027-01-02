@@ -64,4 +64,4 @@ export TEST_DATABASE_URL="postgresql://postgres:integration-test@127.0.0.1:${pos
 # The hold tests freeze the server with docker pause.
 export POSTGRES_CONTAINER="${postgres_container}"
 
-uv run pytest tests/integration/test_consumer_recovery.py tests/integration/test_redelivery_bound.py tests/integration/test_purge_veto_durable.py tests/integration/test_stall_health.py tests/integration/test_hold_bounds_real.py -m integration --no-cov "$@"
+uv run pytest tests/integration/test_consumer_recovery.py tests/integration/test_redelivery_bound.py tests/integration/test_purge_veto_durable.py tests/integration/test_stall_health.py tests/integration/test_hold_bounds_real.py tests/integration/test_frozen_postgres_health.py -m integration --no-cov "$@"

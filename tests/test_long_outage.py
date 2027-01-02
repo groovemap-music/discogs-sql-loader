@@ -14,6 +14,7 @@ from psycopg.errors import OperationalError
 
 from tableinator.batch_processor import BatchWriteResult, PostgreSQLBatchProcessor
 from tableinator.tableinator import on_data_message
+from tests.hashes import content_hash
 from tests.test_batch_processor import processor_config
 
 
@@ -44,7 +45,7 @@ async def test_delivery_path_settles_every_message_through_a_1100_failure_outage
     with patch("tableinator.tableinator.connection_pool", pool), patch("tableinator.tableinator.outage_backoff", backoff):
         for _ in range(OUTAGE_LENGTH):
             message = AsyncMock(spec=AbstractIncomingMessage)
-            message.body = b'{"id": "1", "sha256": "h"}'
+            message.body = b'{"id": "1", "sha256": "aaa9402664f1a41f40ebbc52c9993eb66aeb366602958fdfaa283b71e64db123"}'
             message.routing_key = "artists"
             message.headers = {}
             messages.append(message)
@@ -74,7 +75,7 @@ async def test_batch_engine_keeps_the_message_pending_through_a_1100_failure_out
     ack = AsyncMock()
     nack = AsyncMock()
 
-    assert await processor.add_message("artists", {"id": "1", "sha256": "h"}, ack, nack)
+    assert await processor.add_message("artists", {"id": "1", "sha256": content_hash("h")}, ack, nack)
     for _ in range(OUTAGE_LENGTH - 1):
         clock[0] += 1.01  # the engine holds the key off for at most backoff_max
         assert not await processor.flush_queue("artists")  # never reports "nothing pending" while it is unwritten

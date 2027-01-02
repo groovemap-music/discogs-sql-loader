@@ -12,6 +12,7 @@ from psycopg.errors import OperationalError
 
 import tableinator.tableinator as service
 from tableinator.batch_processor import BatchConfig, BatchWriteResult, PostgreSQLBatchProcessor
+from tests.hashes import content_hash
 
 
 def make_processor(**overrides: Any) -> PostgreSQLBatchProcessor:
@@ -29,7 +30,7 @@ def make_processor(**overrides: Any) -> PostgreSQLBatchProcessor:
 
 
 async def submit(processor: PostgreSQLBatchProcessor, ack: AsyncMock, nack: AsyncMock) -> None:
-    assert await processor.add_message("artists", {"id": "1", "sha256": "h"}, ack, nack)
+    assert await processor.add_message("artists", {"id": "1", "sha256": content_hash("h")}, ack, nack)
     assert processor.get_stats()["pending"]["artists"] == 1
 
 

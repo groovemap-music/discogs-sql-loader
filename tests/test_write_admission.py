@@ -8,6 +8,8 @@ from uuid import uuid4
 
 import pytest
 
+from tests.hashes import content_hash
+
 
 @pytest.mark.asyncio
 async def test_entity_queues_share_admission_and_cancel_safely(monkeypatch) -> None:
@@ -52,7 +54,7 @@ async def test_entity_queues_share_admission_and_cancel_safely(monkeypatch) -> N
     messages = []
     for _ in range(9):
         message = MagicMock()
-        message.body = json.dumps({"id": str(uuid4()), "sha256": "hash", "name": "record"}).encode()
+        message.body = json.dumps({"id": str(uuid4()), "sha256": content_hash("hash"), "name": "record"}).encode()
         message.headers = {}
         message.ack = AsyncMock()
         message.nack = AsyncMock()

@@ -19,6 +19,7 @@ from tableinator.batch_writer import BatchWriteResult, PostgreSQLBatchWriter
 from tableinator.identity import AliasSummary, AliasTally
 from tableinator.record_persistence import PostgreSQLRecordPersistence
 from tableinator.tableinator import on_data_message
+from tests.hashes import content_hash
 
 
 if TYPE_CHECKING:
@@ -67,21 +68,21 @@ async def test_single_record_upsert_round_trips_jsonb_and_preserves_hash_gate(
     """Changed hashes update JSONB; unchanged hashes do not rewrite payloads."""
     pool = SingleConnectionPool(postgres_connection)
     persistence = PostgreSQLRecordPersistence(pool, MagicMock(), 0.9, lambda data: {"source": data["id"]})
-    original = {"id": "42", "name": "First", "sha256": "hash-1", "nested": {"year": 1977}}
+    original = {"id": "42", "name": "First", "sha256": content_hash("hash-1"), "nested": {"year": 1977}}
 
     await persistence.persist_record("artists", "42", original)
     row = await (await postgres_connection.execute("SELECT hash, data FROM artists WHERE data_id = '42'")).fetchone()
-    assert row == ("hash-1", original)
+    assert row == (original["sha256"], original)
 
-    changed = {**original, "name": "Changed", "sha256": "hash-2"}
+    changed = {**original, "name": "Changed", "sha256": content_hash("hash-2")}
     await persistence.persist_record("artists", "42", changed)
     row = await (await postgres_connection.execute("SELECT hash, data FROM artists WHERE data_id = '42'")).fetchone()
-    assert row == ("hash-2", changed)
+    assert row == (changed["sha256"], changed)
 
     same_hash_new_payload = {**changed, "name": "Must not replace stored data"}
     await persistence.persist_record("artists", "42", same_hash_new_payload)
     row = await (await postgres_connection.execute("SELECT hash, data FROM artists WHERE data_id = '42'")).fetchone()
-    assert row == ("hash-2", changed)
+    assert row == (changed["sha256"], changed)
 
 
 @pytest.mark.asyncio
@@ -92,17 +93,17 @@ async def test_release_upsert_backfills_media_on_an_unchanged_hash(
     pool = SingleConnectionPool(postgres_connection)
     canonical_media = {"kind": "vinyl", "format": "LP"}
     persistence = PostgreSQLRecordPersistence(pool, MagicMock(), 0.9, lambda _data: canonical_media)
-    stored = {"id": "7", "title": "Legacy", "sha256": "same-hash"}
+    stored = {"id": "7", "title": "Legacy", "sha256": content_hash("same-hash")}
     await postgres_connection.execute(
         "INSERT INTO releases (hash, data_id, data, media) VALUES (%s, %s, %s, NULL)",
-        ("same-hash", "7", Jsonb(stored)),
+        (stored["sha256"], "7", Jsonb(stored)),
     )
 
     outcome = await persistence.persist_record("releases", "7", {**stored, "title": "Ignored because hash is unchanged"})
     row = await (await postgres_connection.execute("SELECT hash, data, media FROM releases WHERE data_id = '7'")).fetchone()
 
     assert outcome == "media_backfilled"
-    assert row == ("same-hash", stored, canonical_media)
+    assert row == (stored["sha256"], stored, canonical_media)
 
 
 @pytest.mark.asyncio
@@ -165,7 +166,7 @@ async def test_persist_record_writes_the_native_id_on_the_non_batch_path(
     pool = SingleConnectionPool(postgres_connection)
     persistence = PostgreSQLRecordPersistence(pool, MagicMock(), 0.9, lambda data: {"source": data["id"]})
 
-    await persistence.persist_record("labels", "5", {"id": "5", "name": "Label", "sha256": "hash-1"})
+    await persistence.persist_record("labels", "5", {"id": "5", "name": "Label", "sha256": content_hash("hash-1")})
 
     row = await (await postgres_connection.execute("SELECT gm_item_id FROM labels WHERE data_id = '5'")).fetchone()
     assert row is not None
@@ -200,8 +201,8 @@ async def test_shared_batch_engine_writes_real_postgres_and_settles_each_deliver
     acks = [AsyncMock(), AsyncMock()]
     nacks = [AsyncMock(), AsyncMock()]
 
-    await processor.add_message("artists", {"id": "201", "name": "First", "sha256": "h-201"}, acks[0], nacks[0])
-    await processor.add_message("artists", {"id": "202", "name": "Second", "sha256": "h-202"}, acks[1], nacks[1])
+    await processor.add_message("artists", {"id": "201", "name": "First", "sha256": content_hash("h-201")}, acks[0], nacks[0])
+    await processor.add_message("artists", {"id": "202", "name": "Second", "sha256": content_hash("h-202")}, acks[1], nacks[1])
 
     rows = await (await postgres_connection.execute("SELECT data_id, data->>'name' FROM artists ORDER BY data_id")).fetchall()
     assert rows == [("201", "First"), ("202", "Second")]
@@ -219,25 +220,25 @@ async def test_shared_batch_engine_preserves_real_unchanged_media_and_identity_r
     processor = PostgreSQLBatchProcessor(pool, engine_config(batch_size=3), admission)
     writer = PostgreSQLBatchWriter(pool, MagicMock(), lambda data: {"source": data["id"]}, admission)
 
-    await writer.process_batch("artists", [BatchRecord("301", {"id": "301", "name": "Stable"}, "same")])
+    await writer.process_batch("artists", [BatchRecord("301", {"id": "301", "name": "Stable"}, content_hash("same"))])
     await postgres_connection.execute(
         "INSERT INTO artists (hash, data_id, data, gm_item_id) VALUES (%s, %s, %s, NULL)",
-        ("legacy", "302", Jsonb({"id": "302", "name": "Legacy"})),
+        (content_hash("legacy"), "302", Jsonb({"id": "302", "name": "Legacy"})),
     )
     await postgres_connection.execute(
         "INSERT INTO releases (hash, data_id, data, media, gm_item_id) VALUES (%s, %s, %s, NULL, NULL)",
-        ("release", "303", Jsonb({"id": "303", "title": "Legacy release"})),
+        (content_hash("release"), "303", Jsonb({"id": "303", "title": "Legacy release"})),
     )
     await postgres_connection.commit()
 
     artist_acks = [AsyncMock(), AsyncMock()]
-    await processor.add_message("artists", {"id": "301", "name": "Ignored", "sha256": "same"}, artist_acks[0], AsyncMock())
-    await processor.add_message("artists", {"id": "302", "name": "Legacy", "sha256": "legacy"}, artist_acks[1], AsyncMock())
+    await processor.add_message("artists", {"id": "301", "name": "Ignored", "sha256": content_hash("same")}, artist_acks[0], AsyncMock())
+    await processor.add_message("artists", {"id": "302", "name": "Legacy", "sha256": content_hash("legacy")}, artist_acks[1], AsyncMock())
     await processor.flush_queue("artists")
     release_ack = AsyncMock()
     await processor.add_message(
         "releases",
-        {"id": "303", "title": "Legacy release", "sha256": "release", "formats": [{"name": "Vinyl", "qty": "1"}]},
+        {"id": "303", "title": "Legacy release", "sha256": content_hash("release"), "formats": [{"name": "Vinyl", "qty": "1"}]},
         release_ack,
         AsyncMock(),
     )
@@ -275,7 +276,7 @@ async def test_shared_engine_retries_a_transient_before_real_postgres_commit(
     processor._process_batch = fail_once  # type: ignore[method-assign]
     ack = AsyncMock()
     nack = AsyncMock()
-    await processor.add_message("labels", {"id": "401", "name": "Recovered", "sha256": "h"}, ack, nack)
+    await processor.add_message("labels", {"id": "401", "name": "Recovered", "sha256": content_hash("h")}, ack, nack)
     assert await processor.flush_queue("labels")
 
     assert attempts == 2
@@ -306,8 +307,8 @@ async def test_shared_engine_isolates_poison_vetoes_purge_and_commits_healthy_ta
     poison_nack = AsyncMock()
     healthy_ack = AsyncMock()
     healthy_nack = AsyncMock()
-    await processor.add_message("masters", {"id": "poison", "title": "Bad", "sha256": "bad"}, poison_ack, poison_nack)
-    await processor.add_message("masters", {"id": "healthy", "title": "Good", "sha256": "good"}, healthy_ack, healthy_nack)
+    await processor.add_message("masters", {"id": "poison", "title": "Bad", "sha256": content_hash("bad")}, poison_ack, poison_nack)
+    await processor.add_message("masters", {"id": "healthy", "title": "Good", "sha256": content_hash("good")}, healthy_ack, healthy_nack)
 
     poison_ack.assert_not_awaited()
     poison_nack.assert_awaited_once()
@@ -328,8 +329,8 @@ async def test_a_numeric_id_is_dead_lettered_and_the_master_behind_it_written(
     bad_ack, bad_nack = AsyncMock(), AsyncMock()
     good_ack, good_nack = AsyncMock(), AsyncMock()
 
-    assert not await processor.add_message("masters", {"id": 4242, "title": "Numeric", "sha256": "n"}, bad_ack, bad_nack)
-    assert await processor.add_message("masters", {"id": "6002", "title": "Healthy", "sha256": "h"}, good_ack, good_nack)
+    assert not await processor.add_message("masters", {"id": 4242, "title": "Numeric", "sha256": content_hash("n")}, bad_ack, bad_nack)
+    assert await processor.add_message("masters", {"id": "6002", "title": "Healthy", "sha256": content_hash("h")}, good_ack, good_nack)
     assert await processor.flush_queue("masters")
 
     bad_nack.assert_awaited_once()
@@ -370,8 +371,8 @@ async def test_shutdown_drain_commits_pending_shared_engine_work(
 ) -> None:
     processor = PostgreSQLBatchProcessor(SingleConnectionPool(postgres_connection), engine_config(batch_size=10), WriteAdmission(1))
     acks = [AsyncMock(), AsyncMock()]
-    await processor.add_message("labels", {"id": "501", "name": "One", "sha256": "one"}, acks[0], AsyncMock())
-    await processor.add_message("labels", {"id": "502", "name": "Two", "sha256": "two"}, acks[1], AsyncMock())
+    await processor.add_message("labels", {"id": "501", "name": "One", "sha256": content_hash("one")}, acks[0], AsyncMock())
+    await processor.add_message("labels", {"id": "502", "name": "Two", "sha256": content_hash("two")}, acks[1], AsyncMock())
     processor.shutdown()
 
     assert await processor.flush_all()
@@ -385,7 +386,7 @@ async def test_non_batch_handler_uses_shared_delivery_runner_against_real_postgr
     postgres_connection: psycopg.AsyncConnection[Any],
 ) -> None:
     incoming = AsyncMock()
-    incoming.body = dumps({"id": "601", "name": "Direct", "sha256": "direct"})
+    incoming.body = dumps({"id": "601", "name": "Direct", "sha256": content_hash("direct")})
     incoming.headers = None
 
     with (

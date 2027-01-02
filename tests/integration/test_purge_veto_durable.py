@@ -144,7 +144,7 @@ def fresh_processor(stack_pool: AsyncPostgreSQLPool, admission: WriteAdmission, 
     `batch` is also the smallest batch, so a processor flushes exactly when that many records have arrived.
     """
     config = BatchConfig(batch_size=batch, min_batch_size=min(batch, 10), flush_interval=0.05)
-    return PostgreSQLBatchProcessor(stack_pool, config, admission, version_guard=guard)
+    return PostgreSQLBatchProcessor(stack_pool, config, admission, version_guard=guard, completion_latch=service.extraction_latch)
 
 
 @pytest_asyncio.fixture
@@ -212,12 +212,15 @@ async def _no_refresh(*_args: Any, **_kwargs: Any) -> None:
     return None
 
 
-async def poison(stack: Stack) -> None:
+async def poison(stack: Stack, waiting: int = 1) -> None:
     """A record PostgreSQL itself refuses: jsonb cannot hold a NUL, so it is dead-lettered."""
     await stack.publish(dumps({"id": "99", "name": "bad\x00name", "sha256": "9" * 64}))
     assert service.batch_processor is not None
-    await service.batch_processor.flush_queue(DATA_TYPE)
-    await stack.dead_lettered(1)
+    async with asyncio.timeout(20):
+        while not service.batch_processor.had_dlq_nacks(DATA_TYPE):
+            await service.batch_processor.flush_queue(DATA_TYPE)
+            await asyncio.sleep(0.02)
+    await stack.dead_lettered(waiting)
 
 
 async def test_a_clean_type_purges_and_records_no_veto(stack: Stack) -> None:
@@ -473,3 +476,135 @@ async def test_an_unreadable_dlq_depth_never_purges(guarded: Stack) -> None:
 
     assert await guarded.rows() == 1 + len(FRESH_IDS)
     assert await guarded.vetoed(SIGNALLED) == [DATA_TYPE]
+
+
+# ── gm-discogs-sql-loader-pgvf ───────────────────────────────────────────────────────────────────
+# F3: a purged row leaves no version to compare an old dead letter with. The completed extraction does.
+
+
+async def ids(stack: Stack) -> list[str]:
+    async with await psycopg.AsyncConnection.connect(stack.dsn) as connection:
+        rows = await (await connection.execute("SELECT data_id FROM artists ORDER BY data_id")).fetchall()
+    return [str(row[0]) for row in rows]
+
+
+async def replay(stack: Stack, mode: str, record_id: str, dump_version: str) -> None:
+    """Redeliver one record through the real queue and handler, and wait until it is acknowledged."""
+    if mode == "batch":
+        with batching(1):
+            await stack.publish(Stack.record(record_id, dump_version))
+            await stack.settle_batch(1)
+        return
+    write = service.PostgreSQLRecordPersistence.persist_record
+    settled: list[str] = []
+
+    async def persist(self: Any, *args: Any, **kwargs: Any) -> str:
+        outcome = await write(self, *args, **kwargs)
+        settled.append(outcome)
+        return outcome
+
+    with (
+        patch.object(service, "BATCH_MODE", False),
+        patch.object(service, "batch_processor", None),
+        patch.object(service.PostgreSQLRecordPersistence, "persist_record", persist),
+    ):
+        await stack.publish(Stack.record(record_id, dump_version))
+        async with asyncio.timeout(20):
+            while not settled:
+                await asyncio.sleep(0.02)
+    await stack.dead_lettered(0)
+
+
+@pytest.mark.parametrize("mode", ["batch", "single"])
+@pytest.mark.parametrize("restarted", [False, True])
+async def test_an_old_dead_letter_does_not_bring_back_a_purged_row(guarded: Stack, mode: str, restarted: bool) -> None:
+    await guarded.signal(SIGNALLED)
+    assert await ids(guarded) == list(FRESH_IDS)
+
+    latch = service.extraction_latch
+    if restarted:
+        # A new process knows only what its startup probe finds.
+        latch = await probe_latch_relation(guarded.pool, structlog.get_logger(__name__))
+        assert latch is not None
+        assert latch is not service.extraction_latch
+    with patch.object(service, "extraction_latch", latch):
+        await replay(guarded, mode, STALE_ID, STORED)
+
+    assert await ids(guarded) == list(FRESH_IDS)
+
+
+@pytest.mark.parametrize("mode", ["batch", "single"])
+async def test_the_completed_extractions_own_records_and_newer_ones_are_still_written(guarded: Stack, mode: str) -> None:
+    """A dead letter of the completed extraction itself is replayed to refresh its row, so it must be written."""
+    await guarded.signal(SIGNALLED)
+
+    await replay(guarded, mode, "6", SIGNALLED)
+    await replay(guarded, mode, "7", "20270101")
+
+    assert await ids(guarded) == [*FRESH_IDS, "6", "7"]
+
+
+@pytest.mark.parametrize("mode", ["batch", "single"])
+async def test_a_first_import_is_not_refused(guarded: Stack, mode: str) -> None:
+    """An empty table with no completed extraction of its own takes any dump, whatever other types finished."""
+    async with await psycopg.AsyncConnection.connect(guarded.dsn, autocommit=True) as admin:
+        await admin.execute("TRUNCATE artists CASCADE")
+        await admin.execute("INSERT INTO loader_extraction_latch (loader, version, signals) VALUES ('discogs', '20261215', ARRAY['labels'])")
+        await admin.execute("INSERT INTO loader_extraction_latch (loader, version, signals) VALUES ('musicbrainz', '20261215', ARRAY['artists'])")
+        # Neither of these can name a dump that exists, so neither may hold an import back.
+        await admin.execute(
+            "INSERT INTO loader_extraction_latch (loader, version, signals) "
+            "VALUES ('discogs', '20269999', ARRAY['artists']), ('discogs', '99991231', ARRAY['artists'])"
+        )
+    try:
+        await replay(guarded, mode, "1", "20200101")
+        assert await ids(guarded) == ["1"]
+    finally:
+        async with await psycopg.AsyncConnection.connect(guarded.dsn, autocommit=True) as admin:
+            await admin.execute("DELETE FROM loader_extraction_latch WHERE loader = 'musicbrainz'")
+
+
+# F4: a refused terminal marker names no row, so it must not stop the purge. A record still must.
+
+
+async def refuse_marker(stack: Stack, waiting: int) -> None:
+    """Send an extraction_complete the handler refuses to the DLQ."""
+    await stack.publish(dumps({"type": "extraction_complete", "version": "20260115", "started_at": "2026-02-02T00:00:00Z", "record_counts": "x"}))
+    await asyncio.wait_for(stack.settled.get(), 20)
+    await stack.dead_lettered(waiting)
+
+
+async def test_refused_markers_in_the_dlq_do_not_veto(stack: Stack) -> None:
+    await stack.load_rows()
+    for waiting in range(1, 7):
+        await refuse_marker(stack, waiting)
+
+    await stack.signal("20260201")
+
+    assert await stack.rows() == len(FRESH_IDS)
+    assert await stack.vetoed("20260201") == []
+    # Read, not consumed: the operator still finds every one of them.
+    await stack.dead_lettered(6)
+
+
+@pytest.mark.parametrize("record_first", [True, False])
+async def test_an_unrefreshed_record_among_refused_markers_still_vetoes(stack: Stack, record_first: bool) -> None:
+    await stack.load_rows()
+    if record_first:
+        await poison(stack)
+        await refuse_marker(stack, 2)
+    else:
+        await refuse_marker(stack, 1)
+        await poison(stack, 2)
+
+    # A restart, so the broker is the only thing that knows.
+    with patch.object(service, "batch_processor", fresh_processor(stack.pool, service.write_admission)):
+        await stack.signal("20260201")
+
+    assert await stack.rows() == 1 + len(FRESH_IDS)
+    assert await stack.vetoed("20260201") == [DATA_TYPE]
+    await stack.dead_lettered(2)
+    first = await stack.dlq.get(fail=True, timeout=5)
+    assert first is not None
+    assert (b"extraction_complete" in first.body) is not record_first, "the peek must put messages back in their places"
+    await first.nack(requeue=True)

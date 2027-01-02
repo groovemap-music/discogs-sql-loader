@@ -24,6 +24,7 @@ from tableinator.graph_derivation import EDGE_COLUMNS, VERTEX_COLUMNS
 from tableinator.media import media_for_release
 from tableinator.record_persistence import PostgreSQLRecordPersistence
 from tableinator.record_version import INVALID_DUMP_VERSION, SUPERSEDED, UNVERSIONED, probe_dump_version_columns, take_dump_version
+from tests.hashes import content_hash
 
 
 if TYPE_CHECKING:
@@ -82,7 +83,7 @@ def release(version: str) -> dict[str, Any]:
     """One release whose title and graph edges name its dump, so a reverted row and reverted edges both show."""
     return {
         "id": "ord-r1",
-        "sha256": f"hash-{version}",
+        "sha256": content_hash(version),
         "title": f"Release from {version}",
         "artists": [{"id": f"ord-a-{version}"}],
         "genres": [f"Genre {version}"],
@@ -130,7 +131,7 @@ async def test_batch_mode_an_older_release_leaves_the_newer_row_and_its_edges(co
 
     await _batch(pool, release(NEW), guard=guard)
     newer = await _state(connection)
-    assert newer[0][:3] == (f"hash-{NEW}", f"Release from {NEW}", NEW)
+    assert newer[0][:3] == (content_hash(NEW), f"Release from {NEW}", NEW)
     assert newer[1:] == ([(f"ord-a-{NEW}",)], [(f"Genre {NEW}",)])
 
     ack, nack, _ = await _batch(pool, release(OLD), guard=guard)
@@ -147,7 +148,7 @@ async def test_single_mode_an_older_release_leaves_the_newer_row_and_its_edges(c
 
     assert await _single(persistence, release(NEW)) == "processed"
     newer = await _state(connection)
-    assert newer[0][:3] == (f"hash-{NEW}", f"Release from {NEW}", NEW)
+    assert newer[0][:3] == (content_hash(NEW), f"Release from {NEW}", NEW)
     assert newer[1:] == ([(f"ord-a-{NEW}",)], [(f"Genre {NEW}",)])
 
     assert await _single(persistence, release(OLD)) == SUPERSEDED
@@ -162,7 +163,7 @@ async def test_the_next_dump_still_replaces_the_row_and_its_edges(connection: ps
     await _batch(pool, release(NEW), guard=guard)
 
     row, artists, genres = await _state(connection)
-    assert row[:3] == (f"hash-{NEW}", f"Release from {NEW}", NEW)
+    assert row[:3] == (content_hash(NEW), f"Release from {NEW}", NEW)
     assert (artists, genres) == ([(f"ord-a-{NEW}",)], [(f"Genre {NEW}",)])
 
 

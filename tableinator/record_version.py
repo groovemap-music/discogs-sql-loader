@@ -34,6 +34,15 @@ row the newer dump dropped.
   normal late replay and is acknowledged. A row with no
   version takes any record, as every row did before.
 
+- A record older than the newest extraction that completed for its type is refused as well, whether
+  or not it has a row. The stored version alone cannot refuse one whose row the newer dump
+  dropped: the purge deleted the row and its version with it, so the record would come back as a
+  ghost until the next purge. The completed extraction is read from `loader_extraction_latch`
+  (`tableinator.extraction_latch.newest_completed_version`) in the write's own transaction, so it
+  survives a restart. Such a record is `superseded` like any other late replay. With no completed
+  extraction (a first import) or no latch relation, only the stored row decides. A record with no
+  `dump_version` cannot be placed before or after an extraction, so this rule never refuses one.
+
 `groovemap-database-schema` owns the column (declared on the Discogs tables since v0.18.0; this
 repository pins v0.19.0); this loader issues no DDL. Until the startup probe finds a `text` `dump_version` on all four entity tables, the guard is off, the
 statements name no such column, and a record older than the stored row still replaces it.
@@ -65,7 +74,7 @@ INVALID_DUMP_VERSION: Final = "invalid_dump_version"
 _SHAPE = re.compile(r"[0-9]{8}")
 
 
-def _orders(value: object) -> bool:
+def is_dump_version(value: object) -> bool:
     """Return whether `value` is a real `YYYYMMDD` date string."""
     if not isinstance(value, str) or not _SHAPE.fullmatch(value):
         return False
@@ -83,7 +92,7 @@ def has_invalid_dump_version(data: dict[str, Any]) -> bool:
     the record is a producer defect, and storing it, or refusing the record silently, would lose a
     changed record without anyone being told.
     """
-    return DUMP_VERSION_KEY in data and not _orders(data[DUMP_VERSION_KEY])
+    return DUMP_VERSION_KEY in data and not is_dump_version(data[DUMP_VERSION_KEY])
 
 
 def take_dump_version(data: dict[str, Any]) -> str | None:
@@ -94,7 +103,7 @@ def take_dump_version(data: dict[str, Any]) -> str | None:
     dead-letter it first (`has_invalid_dump_version`).
     """
     value = data.pop(DUMP_VERSION_KEY, None)
-    return value if _orders(value) else None
+    return value if is_dump_version(value) else None
 
 
 def is_superseded(record_version: str | None, stored_version: str | None) -> bool:
@@ -105,6 +114,16 @@ def is_superseded(record_version: str | None, stored_version: str | None) -> boo
     if stored_version is None:
         return False
     return record_version is None or record_version.encode() < stored_version.encode()
+
+
+def predates(record_version: str | None, completed_version: str | None) -> bool:
+    """Return whether the record comes from an older dump than the type's newest completed extraction.
+
+    Unlike `is_superseded`, a record with no version is not refused: nothing says it is old.
+    """
+    if record_version is None or completed_version is None:
+        return False
+    return record_version.encode() < completed_version.encode()
 
 
 def accepts(table: sql.Composable, incoming: str = "EXCLUDED") -> sql.Composed:

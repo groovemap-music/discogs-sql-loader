@@ -8,6 +8,7 @@ import pytest
 from common import WriteAdmission
 
 from tableinator.batch_processor import BatchConfig, PostgreSQLBatchProcessor
+from tests.hashes import content_hash
 
 
 def _pool() -> MagicMock:
@@ -33,7 +34,7 @@ async def _add(processor: PostgreSQLBatchProcessor, data_type: str, count: int) 
     for index in range(count):
         await processor.add_message(
             data_type,
-            {"id": f"{data_type}-{index}", "name": f"Record {index}", "sha256": f"hash-{index}"},
+            {"id": f"{data_type}-{index}", "name": f"Record {index}", "sha256": content_hash(f"hash-{index}")},
             AsyncMock(),
             AsyncMock(),
         )

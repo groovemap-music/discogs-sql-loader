@@ -27,6 +27,7 @@ from tableinator import telemetry
 from tableinator.batch_processor import BatchConfig, PostgreSQLBatchProcessor
 from tableinator.batch_writer import BatchWriteResult
 from tableinator.tableinator import StartupFailure, main, make_data_handler
+from tests.hashes import content_hash
 
 
 if TYPE_CHECKING:
@@ -72,7 +73,7 @@ class FakeQueue:
 
 
 def artist_message(data_id: str = "123456") -> bytes:
-    return json.dumps({"id": data_id, "name": "Test Artist", "sha256": f"hash-{data_id}"}).encode()
+    return json.dumps({"id": data_id, "name": "Test Artist", "sha256": content_hash(f"hash-{data_id}")}).encode()
 
 
 def batch_pool(fetchall_result: list[tuple[Any, ...]]) -> MagicMock:
@@ -272,7 +273,7 @@ class TestFlushSpan:
                 contexts.append(telemetry.span_context_of(span))
                 await processor.add_message(
                     data_type="artists",
-                    data={"id": data_id, "sha256": f"hash-{data_id}"},
+                    data={"id": data_id, "sha256": content_hash(f"hash-{data_id}")},
                     ack_callback=AsyncMock(),
                     nack_callback=AsyncMock(),
                     span_context=telemetry.span_context_of(span),
@@ -303,7 +304,7 @@ class TestFlushSpan:
             with telemetry.consume_span("releases", SAMPLED_PARENT) as span:
                 await processor.add_message(
                     data_type="releases",
-                    data={"id": str(index), "sha256": f"hash-{index}"},
+                    data={"id": str(index), "sha256": content_hash(f"hash-{index}")},
                     ack_callback=AsyncMock(),
                     nack_callback=AsyncMock(),
                     span_context=telemetry.span_context_of(span),
@@ -329,7 +330,7 @@ class TestFlushSpan:
         processor._process_batch = process_batch  # type: ignore[method-assign]
         await processor.add_message(
             data_type="artists",
-            data={"id": "1", "sha256": "hash-1"},
+            data={"id": "1", "sha256": content_hash("hash-1")},
             ack_callback=AsyncMock(),
             nack_callback=AsyncMock(),
         )
@@ -350,7 +351,7 @@ class TestFlushSpan:
 
         await processor.add_message(
             data_type="artists",
-            data={"id": "1", "sha256": "hash-1"},
+            data={"id": "1", "sha256": content_hash("hash-1")},
             ack_callback=AsyncMock(),
             nack_callback=AsyncMock(),
         )
@@ -381,7 +382,7 @@ class TestFlushSpan:
 
         await processor.add_message(
             data_type="artists",
-            data={"id": "1", "sha256": "hash-1"},
+            data={"id": "1", "sha256": content_hash("hash-1")},
             ack_callback=AsyncMock(),
             nack_callback=AsyncMock(),
         )

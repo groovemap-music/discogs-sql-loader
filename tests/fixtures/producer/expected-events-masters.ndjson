@@ -1,0 +1,2 @@
+{"dump_version":"20000101","id":"contract-discogs-masters","sha256":"0a0e5e0a38331894ef5cad6af7c43ccfd2c1f770c774a5d6515e6834ac7e6fb3","title":"Contract Master","type":"data","year":"2000"}
+{"data_type":"masters","file":"discogs_20000101_masters.xml.gz","skipped_lines":0,"timestamp":"2000-01-01T00:00:00Z","total_processed":1,"type":"file_complete"}

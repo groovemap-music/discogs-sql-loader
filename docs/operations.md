@@ -34,7 +34,12 @@ The input contract is `groovemap.catalog-events` version 1. The default Discogs
 exchange prefix is `groovemap-discogs`, producing one durable fanout exchange for each
 supported entity: `artists`, `labels`, `masters`, and `releases`.
 
-Normal messages require a non-empty `id`. Their source hash and normalized payload are
+Normal messages require a non-empty `id` and a `sha256` of 64 hex characters. `artists`, `labels`,
+`genres` and `styles` must be lists when they are present. A missing list is how the producer says
+"none" and is valid; a `null`, a string, a number or an object is not, because readers of the stored
+document iterate these fields. A record that breaks the shape is dead-lettered as `invalid_shape`, with
+the field names (never the values) in the log line `Message has fields of the wrong shape`. The
+source hash and normalized payload are
 upserted into the matching PostgreSQL table:
 
 | Table | Primary key | Stored data |
@@ -156,7 +161,7 @@ does not read `consumer_count` from `declare_queue(passive=True)` on that channe
 aio-pika's `RobustChannel` answers from a cache for a queue it already knows.
 
 An `extraction_complete` delivery flushes all pending data before guarded stale-row
-cleanup. Cleanup is skipped when a message for that entity is in its dead-letter queue or
+cleanup. Cleanup is skipped when a record for that entity is in its dead-letter queue or
 when the deletion would meet or exceed `PURGE_MAX_DELETE_FRACTION` of a non-empty table.
 
 A marker whose purge inputs cannot be parsed (a `started_at` that is not an ISO 8601 string, a
@@ -173,7 +178,12 @@ thousands of times a second, forever.
 The veto reads three sources, so it survives a restart and covers dead letters the broker made
 itself: this run's rejections in memory, the depth of the entity's `.dlq` on the broker, and
 `loader_extraction_latch.purge_vetoed` for this extraction. If the broker cannot be read, the
-purge is skipped. Every veto is written to `purge_vetoed`, one array per extraction.
+purge is skipped. A refused terminal marker in the `.dlq` is not a record and left no row unrefreshed,
+so it does not count. To tell, the loader fetches the waiting messages unacknowledged up to the first
+record and puts them all back; the queue is unchanged, except that the messages are then flagged as
+redelivered. When only markers wait, it logs `Only refused terminal markers are in the dead-letter
+queue` and purges. A body it cannot parse, more than 200 waiting messages, or a message some other
+client holds counts as a record. Every veto is written to `purge_vetoed`, one array per extraction.
 
 **A dead letter keeps vetoing until someone deals with it.** Stale rows for that entity stay until
 the DLQ is empty. Deal with it only after that run's `extraction_complete` has settled: the DLQ is
@@ -183,7 +193,9 @@ with a restart in between, loses the veto. Look at what is there first, then do 
 - Replay the records once the cause is fixed, so their rows refresh. **Check the startup log first.**
   With `Out-of-order guard enabled` (the normal state, with `groovemap-database-schema` v0.18.0 or
   later applied), a record older than its stored row is acknowledged without writing anything
-  (outcome `superseded`), so a late replay cannot overwrite a newer row. While it says
+  (outcome `superseded`), so a late replay cannot overwrite a newer row. A record older than the
+  type's newest completed extraction is acknowledged the same way even when its row is gone, so a late
+  replay cannot bring back a row that extraction purged. While it says
   `Out-of-order guard disabled`, the schema has no `dump_version` column: apply it and restart
   before replaying, because a replay after the next dump's records arrive would write last month's
   record over this month's row and refresh its `updated_at`, so the purge keeps it too. See
@@ -361,12 +373,29 @@ The JSON at `/health`:
 - identifies the service as `discogs-sql-loader`;
 - reports `starting`, `healthy`, or `unhealthy`;
 - lists the current task, per-entity counts, active consumers, and completed files;
+- reports `postgres_oldest_write_seconds`, the age of the longest PostgreSQL write in flight, `0.0` when
+  there is none (see [A write that does not finish](#a-write-that-does-not-finish));
 - reports `seen_list_mode`, the [reload seen-list mode](#reload-seen-lists) the startup probe allowed.
 
 Container logs go through the shared structured-logging runtime under the same service name,
 to the console and to `/logs/discogs-sql-loader.log` (override with `LOG_FILE`; running locally without `/logs`
 falls back to console-only logging). That file is a size-capped `RotatingFileHandler` bounded by
 `LOG_FILE_MAX_BYTES` / `LOG_FILE_BACKUP_COUNT` (see [Logging](#logging)).
+
+### A write that does not finish
+
+A frozen PostgreSQL raises no error: the write only waits. Once a write has been in flight for 30 s the
+loader logs `A PostgreSQL write is still in flight` at warning, once per write, with `data_type` and
+`write_age_seconds`, and `The overdue PostgreSQL write has ended` when it finishes or fails.
+`postgres_oldest_write_seconds` shows the same age at any time.
+
+The age alone does not change the health status, because a write waiting for a lock on a healthy server
+looks the same. In batch mode `POSTGRES_BATCH_MAX_WRITE_S` (120 s) cancels the write and it is retried, so
+the age starts again from 0, and `/health` turns `unhealthy` at `POSTGRES_BATCH_STALL_S` (300 s) or at
+`POSTGRES_HEALTH_RETRY_THRESHOLD` failures in a row. With `POSTGRES_BATCH_MODE=false` nothing ends the
+write, and neither bound applies to it: the warning and the age are the only signs. Record writes and the terminal
+marker's own bookkeeping are counted; the stale-row purge and the derived refresh are not, because they
+run for minutes by design.
 
 ### Identifier alias summary
 
@@ -463,8 +492,13 @@ belongs to the separate `deployment` repository.
   failure; the entry clears when the marker settles.
 - `Refusing an extraction_complete that cannot be parsed`: the producer published a marker the
   purge cannot read. It is in the type's DLQ, and `derived_relation_refresh_last_refused.reason`
-  says which field. While it is there it vetoes that type's next purge, like any dead letter: fix
-  the producer, then clear it.
+  says which field. It does not hold up that type's next purge: fix the producer, then clear it.
+- `A PostgreSQL write is still in flight`: see [A write that does not
+  finish](#a-write-that-does-not-finish). Check whether PostgreSQL answers at all, then
+  `pg_stat_activity` for what the write waits for.
+- A deliberate load of an older dump writes nothing (`Skipped records older than the newest completed
+  extraction`), even into emptied tables: the newer extraction is still recorded in
+  `loader_extraction_latch`. To start over from an older dump, use a fresh database.
 - Durable terminal delivery is requeued: consumers are paused first, so the queued
   message cannot hot-loop. A nack does not spend `x-delivery-limit`, so nothing else would stop
   it. Inspect the schema probe,

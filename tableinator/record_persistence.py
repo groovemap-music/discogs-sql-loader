@@ -5,9 +5,10 @@ from common.identity import resolve_aliases
 from psycopg import sql
 from psycopg.types.json import Jsonb
 
+from tableinator.extraction_latch import LatchRelation, newest_completed_version
 from tableinator.graph_writer import purge_document_graph, write_document_graph
 from tableinator.identity import AliasTally, alias_claims, alias_ref, attach_alias_targets
-from tableinator.record_version import DUMP_VERSION_COLUMN, SUPERSEDED, UNVERSIONED, accepts
+from tableinator.record_version import DUMP_VERSION_COLUMN, SUPERSEDED, UNVERSIONED, accepts, predates
 from tableinator.seen_list import (
     DEFAULT_MIN_FRACTION,
     STALE_TABLE,
@@ -22,6 +23,7 @@ from tableinator.seen_list import (
     set_purge_work_mem,
     start_list,
 )
+from tableinator.write_watch import postgres_writes
 
 
 def _record_upsert(data_type: str, *, versioned: bool) -> sql.Composed:
@@ -115,6 +117,7 @@ class PostgreSQLRecordPersistence:
         seen_min_fraction: float = DEFAULT_MIN_FRACTION,
         version_guard: bool = False,
         alias_tally: AliasTally | None = None,
+        completion_latch: LatchRelation | None = None,
     ) -> None:
         self.connection_pool = connection_pool
         self.logger = logger
@@ -125,6 +128,8 @@ class PostgreSQLRecordPersistence:
         # On only once `probe_dump_version_columns` has found the column on every entity table.
         self.version_guard = version_guard
         self.alias_tally = alias_tally if alias_tally is not None else AliasTally()
+        # Where the guard reads the type's newest completed extraction; None when it is not declared.
+        self.completion_latch = completion_latch
 
     async def purge_stale_rows(
         self,
@@ -374,6 +379,11 @@ class PostgreSQLRecordPersistence:
         `dump_version` is the producer's, already taken out of `data`; the ordering guard keys on
         it once the schema carries the column (`tableinator.record_version`).
         """
+        with postgres_writes.track(data_type):
+            return await self._persist_record(data_type, data_id, data, dump_version)
+
+    async def _persist_record(self, data_type: str, data_id: str, data: dict[str, Any], dump_version: str | None) -> str:
+        """Write the record in one transaction, its age visible to `tableinator.write_watch`."""
         terminal_outcome = "processed"
         # The content-hash gate, answered by the upsert itself. Both statements below read
         # the row's prior hash in a `prior` CTE — evaluated on the pre-statement snapshot,
@@ -393,6 +403,20 @@ class PostgreSQLRecordPersistence:
         async with self.connection_pool.connection() as conn:
             await conn.set_autocommit(False)
             async with conn.transaction(), conn.cursor() as cursor:
+                # A record older than the type's newest completed extraction writes nothing, even
+                # with no row to compare it with: the purge may have deleted that row.
+                if self.version_guard and self.completion_latch is not None and dump_version is not None:
+                    completed = await newest_completed_version(cursor, self.completion_latch, data_type)
+                    if predates(dump_version, completed):
+                        self.logger.info(
+                            "⏭️ Skipped a record older than the newest completed extraction",
+                            data_type=data_type,
+                            data_id=data_id,
+                            dump_version=dump_version,
+                            completed_version=completed,
+                        )
+                        return SUPERSEDED
+
                 # Native identity (ADR 0009): resolve before the upsert, on the same
                 # connection and therefore inside this transaction, so the row is written
                 # with the native item it maps to or not written at all.
